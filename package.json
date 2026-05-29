@@ -1,6 +1,6 @@
 {
   "name": "bookmark-butler",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Bookmark Butler is a smart bookmark manager with fast search and quick save workflows.",
   "main": "src/content-script.js",
   "scripts": {

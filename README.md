@@ -3,7 +3,7 @@
 # Bookmark Butler
 
 ![License](https://img.shields.io/badge/license-GPLv3-blue.svg)
-![Version](https://img.shields.io/badge/version-1.0.0-brightgreen.svg)
+![Version](https://img.shields.io/badge/version-1.0.1-brightgreen.svg)
 ![Chrome Web Store](https://img.shields.io/badge/Google%20Chrome-Available-4285F4.svg)
 ![Microsoft Edge Add-ons](https://img.shields.io/badge/Microsoft%20Edge-Available-0A7ACD.svg)
 
