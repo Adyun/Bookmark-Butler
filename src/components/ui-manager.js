@@ -278,6 +278,18 @@ UIManager.prototype.loadStyles = function () {
  */
 UIManager.prototype.injectFallbackStyles = function () {
   var fallbackCSS = `
+    :host {
+      color: #0f172a;
+      direction: ltr;
+      letter-spacing: normal;
+      text-align: left;
+      text-indent: 0;
+      text-shadow: none;
+      text-transform: none;
+      visibility: visible;
+      white-space: normal;
+      word-spacing: normal;
+    }
     .smart-bookmark-modal-backdrop {
       position: fixed;
       top: 0;
