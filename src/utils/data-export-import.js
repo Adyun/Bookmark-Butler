@@ -4,8 +4,8 @@
 (function () {
     'use strict';
 
-    // 导出格式版本号
-    var FORMAT_VERSION = 1;
+    // 导出格式版本号 (v2 支持跨设备语义映射)
+    var FORMAT_VERSION = 2;
 
     // 需要导出/导入的 chrome.storage.local key 列表
     var EXPORT_KEYS = [
@@ -14,6 +14,483 @@
         'smart_bookmark_pins_v1',
         'queryHistory'
     ];
+
+    /**
+     * 规范化 URL（去除多余空格、协议/主机名转小写、去除末尾斜杠）
+     * @param {string} url
+     * @returns {string}
+     */
+    function normalizeUrl(url) {
+        if (!url || typeof url !== 'string') return '';
+        var u = url.trim();
+        try {
+            var parsed = new URL(u);
+            var protocol = parsed.protocol.toLowerCase();
+            var host = parsed.host.toLowerCase();
+            var pathname = parsed.pathname.replace(/\/+$/, '');
+            var search = parsed.search || '';
+            var hash = parsed.hash || '';
+            return protocol + '//' + host + pathname + search + hash;
+        } catch (e) {
+            return u.replace(/\/+$/, '').toLowerCase();
+        }
+    }
+
+    /**
+     * 规范化根文件夹名称（解决 Edge / Chrome 以及中英双语下根目录名称不一致问题）
+     * @param {string} name
+     * @returns {string}
+     */
+    function normalizeRootFolderName(name) {
+        if (!name || typeof name !== 'string') return '';
+        var trimmed = name.trim();
+        var lower = trimmed.toLowerCase();
+        if (lower === 'bookmarks bar' || lower === 'bookmark bar' ||
+            lower === 'favorites bar' || lower === 'favorite bar' ||
+            lower === '书签栏' || lower === '收藏夹栏' || lower === 'bookmarks' || lower === 'favorites') {
+            return '~bar';
+        }
+        if (lower === 'other bookmarks' || lower === 'other favorites' ||
+            lower === '其他书签' || lower === '其他收藏夹') {
+            return '~other';
+        }
+        if (lower === 'mobile bookmarks' || lower === 'mobile favorites' ||
+            lower === '移动设备书签' || lower === '移动收藏夹') {
+            return '~mobile';
+        }
+        return trimmed;
+    }
+
+    /**
+     * 获取文件夹的规范化完整层级路径
+     * @param {string} folderId
+     * @param {Map} folderMap
+     * @returns {Array<string>}
+     */
+    function getNormalizedFolderPath(folderId, folderMap) {
+        var segments = [];
+        var currentId = folderId;
+        var depth = 0;
+        while (currentId && currentId !== '0' && depth < 20) {
+            var folder = folderMap.get(currentId);
+            if (!folder) break;
+            var title = (folder.title || '').trim();
+            if (title) {
+                segments.unshift(title);
+            }
+            currentId = folder.parentId;
+            depth++;
+        }
+        if (segments.length > 0) {
+            segments[0] = normalizeRootFolderName(segments[0]);
+        }
+        return segments;
+    }
+
+    /**
+     * 通过 background 消息读取书签/文件夹列表
+     * @param {string} action
+     * @param {string} listKey
+     * @returns {Promise<Array>}
+     */
+    function sendMessageForList(action, listKey) {
+        return new Promise(function (resolve, reject) {
+            if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+                reject(new Error('Chrome runtime not available'));
+                return;
+            }
+            chrome.runtime.sendMessage({ action: action }, function (resp) {
+                if (chrome.runtime.lastError) {
+                    reject(new Error(chrome.runtime.lastError.message));
+                    return;
+                }
+                if (resp && resp.error) {
+                    reject(new Error(resp.error));
+                    return;
+                }
+                if (resp && Array.isArray(resp[listKey])) {
+                    resolve(resp[listKey]);
+                    return;
+                }
+                reject(new Error('Invalid ' + listKey + ' response'));
+            });
+        });
+    }
+
+    /**
+     * 异步获取当前浏览器的所有文件夹与书签
+     * @returns {Promise<{folders: Array, bookmarks: Array}>}
+     */
+    function fetchBookmarksAndFolders() {
+        var folderPromise = (window.SMART_BOOKMARK_API && typeof window.SMART_BOOKMARK_API.getAllFolders === 'function')
+            ? window.SMART_BOOKMARK_API.getAllFolders()
+            : sendMessageForList('getBookmarks', 'folders');
+
+        var bookmarkPromise = (window.SMART_BOOKMARK_API && typeof window.SMART_BOOKMARK_API.getAllBookmarks === 'function')
+            ? window.SMART_BOOKMARK_API.getAllBookmarks()
+            : sendMessageForList('getAllBookmarks', 'bookmarks');
+
+        return Promise.all([folderPromise, bookmarkPromise]).then(function (results) {
+            var folders = results[0] || [];
+            var bookmarks = results[1] || [];
+            if (!Array.isArray(folders) || folders.length === 0) {
+                throw new Error('Bookmark folder tree is empty or unavailable');
+            }
+            if (!Array.isArray(bookmarks)) {
+                throw new Error('Bookmark list is unavailable');
+            }
+            return {
+                folders: folders,
+                bookmarks: bookmarks
+            };
+        });
+    }
+
+    function mergeTagLists(left, right) {
+        var seen = {};
+        var merged = [];
+        var source = (left || []).concat(right || []);
+        for (var i = 0; i < source.length; i++) {
+            var tag = (source[i] || '').toString().trim();
+            if (!tag) continue;
+            var key = tag.toLowerCase();
+            if (seen[key]) continue;
+            seen[key] = true;
+            merged.push(tag);
+        }
+        return merged;
+    }
+
+    function mergeQueryRecords(left, right) {
+        var a = left || {};
+        var b = right || {};
+        return {
+            count: (Number(a.count) || 0) + (Number(b.count) || 0),
+            lastUsed: Math.max(Number(a.lastUsed) || 0, Number(b.lastUsed) || 0)
+        };
+    }
+
+    /**
+     * 为导出的 tags、pins、queryHistory 构建语义实体索引（URL、标题与层级路径）
+     * @param {Object} data
+     * @param {Array} folders
+     * @param {Array} bookmarks
+     * @returns {Object}
+     */
+    function buildExportEntities(data, folders, bookmarks) {
+        var folderMap = new Map();
+        for (var i = 0; i < (folders || []).length; i++) {
+            var f = folders[i];
+            if (f && f.id) folderMap.set(f.id, f);
+        }
+        var bookmarkMap = new Map();
+        for (var j = 0; j < (bookmarks || []).length; j++) {
+            var b = bookmarks[j];
+            if (b && b.id) bookmarkMap.set(b.id, b);
+        }
+
+        var neededBookmarkIds = {};
+        var neededFolderIds = {};
+
+        if (data.tags) {
+            if (data.tags.bookmarks) {
+                var bmTagKeys = Object.keys(data.tags.bookmarks);
+                for (var t1 = 0; t1 < bmTagKeys.length; t1++) neededBookmarkIds[bmTagKeys[t1]] = true;
+            }
+            if (data.tags.folders) {
+                var fdTagKeys = Object.keys(data.tags.folders);
+                for (var t2 = 0; t2 < fdTagKeys.length; t2++) neededFolderIds[fdTagKeys[t2]] = true;
+            }
+        }
+        if (data.pins) {
+            if (data.pins.bookmarks) {
+                var bmPinKeys = Object.keys(data.pins.bookmarks);
+                for (var p1 = 0; p1 < bmPinKeys.length; p1++) neededBookmarkIds[bmPinKeys[p1]] = true;
+            }
+            if (data.pins.folders) {
+                var fdPinKeys = Object.keys(data.pins.folders);
+                for (var p2 = 0; p2 < fdPinKeys.length; p2++) neededFolderIds[fdPinKeys[p2]] = true;
+            }
+        }
+        if (data.queryHistory && typeof data.queryHistory === 'object') {
+            for (var q in data.queryHistory) {
+                var qEntry = data.queryHistory[q];
+                if (qEntry && typeof qEntry === 'object') {
+                    var qBmKeys = Object.keys(qEntry);
+                    for (var qk = 0; qk < qBmKeys.length; qk++) neededBookmarkIds[qBmKeys[qk]] = true;
+                }
+            }
+        }
+
+        var entities = {
+            bookmarks: {},
+            folders: {}
+        };
+
+        var allBmIds = Object.keys(neededBookmarkIds);
+        for (var bi = 0; bi < allBmIds.length; bi++) {
+            var bId = allBmIds[bi];
+            var bm = bookmarkMap.get(bId);
+            if (bm) {
+                entities.bookmarks[bId] = {
+                    url: bm.url || '',
+                    title: bm.title || '',
+                    folderPath: bm.parentId ? getNormalizedFolderPath(bm.parentId, folderMap) : []
+                };
+            }
+        }
+
+        var allFdIds = Object.keys(neededFolderIds);
+        for (var fi = 0; fi < allFdIds.length; fi++) {
+            var fdId = allFdIds[fi];
+            var fd = folderMap.get(fdId);
+            if (fd) {
+                entities.folders[fdId] = {
+                    title: fd.title || '',
+                    path: getNormalizedFolderPath(fdId, folderMap)
+                };
+            }
+        }
+
+        return entities;
+    }
+
+    // 保留路径分段边界，避免名称中的分隔符与真实层级冲突。
+    function folderPathKey(segments) {
+        return Array.isArray(segments) && segments.length > 0 ? JSON.stringify(segments) : '';
+    }
+
+    /**
+     * 跨设备导入智能映射：通过 URL 与文件夹路径将旧 ID 对齐到本机真实 ID
+     * @param {Object} parsed
+     * @param {Array} localFolders
+     * @param {Array} localBookmarks
+     * @returns {Object}
+     */
+    function remapImportData(parsed, localFolders, localBookmarks) {
+        if (!parsed || !parsed.entities) {
+            return null;
+        }
+
+        var localFolderMap = new Map();
+        for (var i = 0; i < (localFolders || []).length; i++) {
+            var f = localFolders[i];
+            if (f && f.id) localFolderMap.set(f.id, f);
+        }
+
+        // 构建目标电脑文件夹路径与标题索引
+        var folderByPath = new Map();
+        var folderByTitle = new Map();
+        for (var i2 = 0; i2 < (localFolders || []).length; i2++) {
+            var fd = localFolders[i2];
+            if (!fd || !fd.id) continue;
+            var pathStr = folderPathKey(getNormalizedFolderPath(fd.id, localFolderMap));
+            if (pathStr) {
+                if (!folderByPath.has(pathStr)) folderByPath.set(pathStr, []);
+                folderByPath.get(pathStr).push(fd.id);
+            }
+            var titleLower = (fd.title || '').trim().toLowerCase();
+            if (titleLower) {
+                if (!folderByTitle.has(titleLower)) folderByTitle.set(titleLower, []);
+                folderByTitle.get(titleLower).push(fd.id);
+            }
+        }
+
+        // 构建目标电脑书签精确 URL 与规范化 URL 索引
+        var bookmarkByExactUrl = new Map();
+        var bookmarkByNormUrl = new Map();
+        for (var j = 0; j < (localBookmarks || []).length; j++) {
+            var bm = localBookmarks[j];
+            if (!bm || !bm.id || !bm.url) continue;
+            var rawUrl = bm.url.trim();
+            var nUrl = normalizeUrl(rawUrl);
+
+            if (!bookmarkByExactUrl.has(rawUrl)) bookmarkByExactUrl.set(rawUrl, []);
+            bookmarkByExactUrl.get(rawUrl).push(bm);
+
+            if (nUrl) {
+                if (!bookmarkByNormUrl.has(nUrl)) bookmarkByNormUrl.set(nUrl, []);
+                bookmarkByNormUrl.get(nUrl).push(bm);
+            }
+        }
+
+        // 映射文件夹
+        var folderIdMap = new Map();
+        var backupFolders = parsed.entities.folders || {};
+        for (var oldFId in backupFolders) {
+            var fEntity = backupFolders[oldFId];
+            if (!fEntity) continue;
+            var expectedPathStr = folderPathKey(fEntity.path);
+            var mappedFId = null;
+
+            if (expectedPathStr && folderByPath.has(expectedPathStr)) {
+                var pathFolders = folderByPath.get(expectedPathStr);
+                if (pathFolders.length === 1) mappedFId = pathFolders[0];
+            } else if (fEntity.title) {
+                var candidatesF = folderByTitle.get(fEntity.title.trim().toLowerCase()) || [];
+                if (candidatesF.length === 1) {
+                    mappedFId = candidatesF[0];
+                }
+            }
+
+            if (mappedFId) {
+                folderIdMap.set(oldFId, mappedFId);
+            }
+        }
+
+        // 映射书签
+        var bookmarkIdMap = new Map();
+        var backupBookmarks = parsed.entities.bookmarks || {};
+        for (var oldBId in backupBookmarks) {
+            var bEntity = backupBookmarks[oldBId];
+            if (!bEntity || !bEntity.url) continue;
+
+            var candidatesB = bookmarkByExactUrl.get(bEntity.url.trim()) ||
+                             bookmarkByNormUrl.get(normalizeUrl(bEntity.url)) || [];
+
+            var mappedBId = null;
+            if (candidatesB.length === 1) {
+                mappedBId = candidatesB[0].id;
+            } else if (candidatesB.length > 1) {
+                // 先收集路径匹配项；同目录有多个候选时仍需按标题消歧。
+                var expectedFolderStr = folderPathKey(bEntity.folderPath);
+                var pathHits = [];
+                for (var c = 0; c < candidatesB.length; c++) {
+                    var cand = candidatesB[c];
+                    var candFolderStr = cand.parentId ? folderPathKey(getNormalizedFolderPath(cand.parentId, localFolderMap)) : '';
+                    if (expectedFolderStr && candFolderStr === expectedFolderStr) {
+                        pathHits.push(cand);
+                    }
+                }
+                var narrowedCandidates = pathHits.length > 0 ? pathHits : candidatesB;
+                if (narrowedCandidates.length === 1) {
+                    mappedBId = narrowedCandidates[0].id;
+                } else {
+                    var entityTitle = (bEntity.title || '').trim().toLowerCase();
+                    var titleHits = [];
+                    for (var c2 = 0; c2 < narrowedCandidates.length; c2++) {
+                        if ((narrowedCandidates[c2].title || '').trim().toLowerCase() === entityTitle) {
+                            titleHits.push(narrowedCandidates[c2].id);
+                        }
+                    }
+                    if (titleHits.length === 1) {
+                        mappedBId = titleHits[0];
+                    }
+                }
+            }
+
+            if (mappedBId) {
+                bookmarkIdMap.set(oldBId, mappedBId);
+            }
+        }
+
+        // 转换数据为本机 ID
+        var rawData = parsed.data || {};
+        var remappedData = {
+            tags: { bookmarks: {}, folders: {} },
+            tagFilterStats: rawData.tagFilterStats || {},
+            pins: { bookmarks: {}, folders: {} },
+            queryHistory: {}
+        };
+
+        var matchedBmTags = 0;
+        var matchedFdTags = 0;
+        if (rawData.tags) {
+            if (rawData.tags.bookmarks) {
+                for (var oldBmId in rawData.tags.bookmarks) {
+                    var newBmId = bookmarkIdMap.get(oldBmId);
+                    if (newBmId) {
+                        remappedData.tags.bookmarks[newBmId] = mergeTagLists(
+                            remappedData.tags.bookmarks[newBmId],
+                            rawData.tags.bookmarks[oldBmId]
+                        );
+                        matchedBmTags++;
+                    }
+                }
+            }
+            if (rawData.tags.folders) {
+                for (var oldFolderId in rawData.tags.folders) {
+                    var newFolderId = folderIdMap.get(oldFolderId);
+                    if (newFolderId) {
+                        remappedData.tags.folders[newFolderId] = mergeTagLists(
+                            remappedData.tags.folders[newFolderId],
+                            rawData.tags.folders[oldFolderId]
+                        );
+                        matchedFdTags++;
+                    }
+                }
+            }
+        }
+
+        var matchedPins = 0;
+        if (rawData.pins) {
+            if (rawData.pins.bookmarks) {
+                for (var oldPinBmId in rawData.pins.bookmarks) {
+                    var newPinBmId = bookmarkIdMap.get(oldPinBmId);
+                    if (newPinBmId) {
+                        var incomingPin = rawData.pins.bookmarks[oldPinBmId];
+                        var existingPin = remappedData.pins.bookmarks[newPinBmId];
+                        remappedData.pins.bookmarks[newPinBmId] = typeof existingPin === 'number'
+                            ? Math.max(existingPin, incomingPin)
+                            : incomingPin;
+                        matchedPins++;
+                    }
+                }
+            }
+            if (rawData.pins.folders) {
+                for (var oldPinFId in rawData.pins.folders) {
+                    var newPinFId = folderIdMap.get(oldPinFId);
+                    if (newPinFId) {
+                        var incomingFolderPin = rawData.pins.folders[oldPinFId];
+                        var existingFolderPin = remappedData.pins.folders[newPinFId];
+                        remappedData.pins.folders[newPinFId] = typeof existingFolderPin === 'number'
+                            ? Math.max(existingFolderPin, incomingFolderPin)
+                            : incomingFolderPin;
+                        matchedPins++;
+                    }
+                }
+            }
+        }
+
+        var matchedQueries = 0;
+        if (rawData.queryHistory && typeof rawData.queryHistory === 'object') {
+            for (var q in rawData.queryHistory) {
+                var qEntry = rawData.queryHistory[q];
+                if (!qEntry || typeof qEntry !== 'object') continue;
+                var remappedQ = {};
+                var hasAny = false;
+                for (var oldQueryBmId in qEntry) {
+                    var newQueryBmId = bookmarkIdMap.get(oldQueryBmId);
+                    if (newQueryBmId) {
+                        remappedQ[newQueryBmId] = remappedQ[newQueryBmId]
+                            ? mergeQueryRecords(remappedQ[newQueryBmId], qEntry[oldQueryBmId])
+                            : qEntry[oldQueryBmId];
+                        hasAny = true;
+                    }
+                }
+                if (hasAny) {
+                    remappedData.queryHistory[q] = remappedQ;
+                    matchedQueries++;
+                }
+            }
+        }
+
+        return {
+            remappedData: remappedData,
+            stats: {
+                matchedBookmarks: bookmarkIdMap.size,
+                totalBookmarksInEntities: Object.keys(backupBookmarks).length,
+                unmatchedBookmarks: Object.keys(backupBookmarks).length - bookmarkIdMap.size,
+                matchedFolders: folderIdMap.size,
+                totalFoldersInEntities: Object.keys(backupFolders).length,
+                unmatchedFolders: Object.keys(backupFolders).length - folderIdMap.size,
+                matchedBmTags: matchedBmTags,
+                matchedFdTags: matchedFdTags,
+                matchedPins: matchedPins,
+                matchedQueries: matchedQueries
+            }
+        };
+    }
 
     /**
      * 获取当前日期的 YYYY-MM-DD 格式字符串
@@ -41,42 +518,55 @@
 
                 chrome.storage.local.get(EXPORT_KEYS, function (result) {
                     try {
-                        var exportObj = {
-                            version: FORMAT_VERSION,
-                            extensionVersion: chrome.runtime.getManifest
-                                ? chrome.runtime.getManifest().version
-                                : '1.0.0',
-                            exportedAt: new Date().toISOString(),
-                            data: {
-                                tags: result['smart_bookmark_tags_v1'] || null,
-                                tagFilterStats: result['smart_bookmark_tag_filter_stats_v1'] || null,
-                                pins: result['smart_bookmark_pins_v1'] || null,
-                                queryHistory: result['queryHistory'] || null
-                            }
+                        var rawData = {
+                            tags: result['smart_bookmark_tags_v1'] || null,
+                            tagFilterStats: result['smart_bookmark_tag_filter_stats_v1'] || null,
+                            pins: result['smart_bookmark_pins_v1'] || null,
+                            queryHistory: result['queryHistory'] || null
                         };
 
-                        var jsonStr = JSON.stringify(exportObj, null, 2);
-                        var blob = new Blob([jsonStr], { type: 'application/json' });
-                        var url = URL.createObjectURL(blob);
+                        fetchBookmarksAndFolders().then(function (treeData) {
+                            try {
+                                var entities = buildExportEntities(rawData, treeData.folders, treeData.bookmarks);
 
-                        var a = document.createElement('a');
-                        a.href = url;
-                        a.download = 'smart-bookmark-backup-' + getDateString() + '.json';
-                        a.style.display = 'none';
-                        document.body.appendChild(a);
-                        a.click();
+                                var exportObj = {
+                                    version: FORMAT_VERSION,
+                                    extensionVersion: chrome.runtime && chrome.runtime.getManifest
+                                        ? chrome.runtime.getManifest().version
+                                        : '1.0.2',
+                                    exportedAt: new Date().toISOString(),
+                                    data: rawData,
+                                    entities: entities
+                                };
 
-                        // 清理
-                        setTimeout(function () {
-                            document.body.removeChild(a);
-                            URL.revokeObjectURL(url);
-                        }, 100);
+                                var jsonStr = JSON.stringify(exportObj, null, 2);
+                                var blob = new Blob([jsonStr], { type: 'application/json' });
+                                var url = URL.createObjectURL(blob);
 
-                        // 计算统计信息
-                        var stats = buildStats(exportObj.data);
-                        resolve({
-                            success: true,
-                            message: stats
+                                var a = document.createElement('a');
+                                a.href = url;
+                                a.download = 'smart-bookmark-backup-' + getDateString() + '.json';
+                                a.style.display = 'none';
+                                document.body.appendChild(a);
+                                a.click();
+
+                                // 清理
+                                setTimeout(function () {
+                                    document.body.removeChild(a);
+                                    URL.revokeObjectURL(url);
+                                }, 100);
+
+                                // 计算统计信息
+                                var stats = buildStats(exportObj.data);
+                                resolve({
+                                    success: true,
+                                    message: stats + ' (v2)'
+                                });
+                            } catch (err) {
+                                resolve({ success: false, message: 'Export failed: ' + err.message });
+                            }
+                        }).catch(function (err) {
+                            resolve({ success: false, message: 'Export failed to read bookmark tree: ' + err.message });
                         });
                     } catch (e) {
                         resolve({ success: false, message: 'Export failed: ' + e.message });
@@ -158,61 +648,97 @@
                     return;
                 }
 
-                var data = parsed.data;
+                fetchBookmarksAndFolders().then(function (localData) {
+                    try {
+                        var data = parsed.data;
+                        var remapNote = '';
 
-                // 真正的覆盖模式：为所有导出 key 构建写入数据
-                // 备份文件中缺失/null 的字段 → 写入空值清除旧数据
-                var writeData = {};
+                        if (parsed.entities && typeof parsed.entities === 'object') {
+                            var remapResult = remapImportData(parsed, localData.folders, localData.bookmarks);
+                            if (remapResult) {
+                                var hadEntities = (remapResult.stats.totalBookmarksInEntities + remapResult.stats.totalFoldersInEntities) > 0;
+                                var nothingMatched = remapResult.stats.matchedBookmarks === 0 && remapResult.stats.matchedFolders === 0;
+                                if (hadEntities && nothingMatched) {
+                                    resolve({
+                                        success: false,
+                                        message: '无法匹配本地书签，已取消导入以免清空现有标签。请确认浏览器书签已同步后再试。'
+                                    });
+                                    return;
+                                }
+                                data = remapResult.remappedData;
+                                remapNote = ' (跨设备已恢复 ' + remapResult.stats.matchedBookmarks + ' 书签, ' + remapResult.stats.matchedFolders + ' 文件夹';
+                                var unmatchedTotal = (remapResult.stats.unmatchedBookmarks || 0) + (remapResult.stats.unmatchedFolders || 0);
+                                if (unmatchedTotal > 0) {
+                                    remapNote += ', 未匹配 ' + unmatchedTotal;
+                                }
+                                remapNote += ')';
+                            }
+                        } else if (parsed.version === 1) {
+                            remapNote = ' (v1 单机备份，跨设备无法对齐标签)';
+                        }
 
-                // 标签数据：深度校验每个条目是否为数组
-                if (data.tags && typeof data.tags === 'object') {
-                    writeData['smart_bookmark_tags_v1'] = {
-                        bookmarks: sanitizeTagTable(data.tags.bookmarks),
-                        folders: sanitizeTagTable(data.tags.folders)
-                    };
-                } else {
-                    // 备份中无标签 → 清空本地标签
-                    writeData['smart_bookmark_tags_v1'] = { bookmarks: {}, folders: {} };
-                }
+                        // 真正的覆盖模式：为所有导出 key 构建写入数据
+                        // 备份文件中缺失/null 的字段 → 写入空值清除旧数据
+                        var writeData = {};
 
-                // 标签筛选统计
-                if (data.tagFilterStats && typeof data.tagFilterStats === 'object') {
-                    writeData['smart_bookmark_tag_filter_stats_v1'] = data.tagFilterStats;
-                } else {
-                    writeData['smart_bookmark_tag_filter_stats_v1'] = {};
-                }
+                        // 标签数据：深度校验每个条目是否为数组
+                        if (data.tags && typeof data.tags === 'object') {
+                            writeData['smart_bookmark_tags_v1'] = {
+                                bookmarks: sanitizeTagTable(data.tags.bookmarks),
+                                folders: sanitizeTagTable(data.tags.folders)
+                            };
+                        } else {
+                            // 备份中无标签 → 清空本地标签
+                            writeData['smart_bookmark_tags_v1'] = { bookmarks: {}, folders: {} };
+                        }
 
-                // 置顶数据：深度校验每个条目是否为数字
-                if (data.pins && typeof data.pins === 'object') {
-                    writeData['smart_bookmark_pins_v1'] = {
-                        bookmarks: sanitizePinTable(data.pins.bookmarks),
-                        folders: sanitizePinTable(data.pins.folders)
-                    };
-                } else {
-                    writeData['smart_bookmark_pins_v1'] = { bookmarks: {}, folders: {} };
-                }
+                        // 标签筛选统计
+                        if (data.tagFilterStats && typeof data.tagFilterStats === 'object') {
+                            writeData['smart_bookmark_tag_filter_stats_v1'] = data.tagFilterStats;
+                        } else {
+                            writeData['smart_bookmark_tag_filter_stats_v1'] = {};
+                        }
 
-                // 搜索历史
-                if (data.queryHistory && typeof data.queryHistory === 'object') {
-                    writeData['queryHistory'] = data.queryHistory;
-                } else {
-                    writeData['queryHistory'] = {};
-                }
+                        // 置顶数据：深度校验每个条目是否为数字
+                        if (data.pins && typeof data.pins === 'object') {
+                            writeData['smart_bookmark_pins_v1'] = {
+                                bookmarks: sanitizePinTable(data.pins.bookmarks),
+                                folders: sanitizePinTable(data.pins.folders)
+                            };
+                        } else {
+                            writeData['smart_bookmark_pins_v1'] = { bookmarks: {}, folders: {} };
+                        }
 
-                // 覆盖写入（所有 key 都被赋值，确保旧数据不残留）
-                chrome.storage.local.set(writeData, function () {
-                    if (chrome.runtime.lastError) {
-                        resolve({ success: false, message: 'Storage write error: ' + chrome.runtime.lastError.message });
-                        return;
-                    }
+                        // 搜索历史
+                        if (data.queryHistory && typeof data.queryHistory === 'object') {
+                            writeData['queryHistory'] = data.queryHistory;
+                        } else {
+                            writeData['queryHistory'] = {};
+                        }
 
-                    // 刷新内存中所有缓存（含 queryHistory）
-                    refreshInMemoryData().then(function () {
-                        var stats = buildStats(data);
-                        resolve({
-                            success: true,
-                            message: stats
+                        // 覆盖写入（所有 key 都被赋值，确保旧数据不残留）
+                        chrome.storage.local.set(writeData, function () {
+                            if (chrome.runtime.lastError) {
+                                resolve({ success: false, message: 'Storage write error: ' + chrome.runtime.lastError.message });
+                                return;
+                            }
+
+                            // 刷新内存中所有缓存（含 queryHistory）
+                            refreshInMemoryData().then(function () {
+                                var stats = buildStats(data);
+                                resolve({
+                                    success: true,
+                                    message: stats + remapNote
+                                });
+                            });
                         });
+                    } catch (err) {
+                        resolve({ success: false, message: 'Import processing failed: ' + err.message });
+                    }
+                }).catch(function (fetchErr) {
+                    resolve({
+                        success: false,
+                        message: '读取本地书签失败，已取消导入: ' + (fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr))
                     });
                 });
             } catch (e) {
