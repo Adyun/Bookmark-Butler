@@ -7,6 +7,10 @@ ModalManager.prototype.enterFolder = function (folderId, folderTitle, options) {
   if (typeof this.closeTagFilterPopover === 'function') {
     this.closeTagFilterPopover();
   }
+  if (typeof this.cancelPendingSearch === 'function') {
+    this.cancelPendingSearch();
+  }
+  var navGeneration = ++this.folderNavGeneration;
 
   // 保存当前状态到导航栈
   if (!skipHistoryPush) {
@@ -53,6 +57,10 @@ ModalManager.prototype.enterFolder = function (folderId, folderTitle, options) {
     bookmarksPromise,
     tagsReadyPromise
   ]).then(function (results) {
+    if (navGeneration !== self.folderNavGeneration) return;
+    if (!self.isInFolderView || self.currentFolderId !== folderId) return;
+    if (!self.uiManager || !self.uiManager.isModalVisible) return;
+
     var subFolders = results[0];
     var bookmarks = results[1];
 
@@ -110,7 +118,7 @@ ModalManager.prototype.enterFolder = function (folderId, folderTitle, options) {
     self.filteredBookmarks = combinedItems;
 
     // 进入文件夹时重置筛选器为"全部"
-    if (self.currentFilter !== 'all' || self.currentTagFilter) {
+    if (!options.preserveFilters && (self.currentFilter !== 'all' || self.currentTagFilter)) {
       self.currentFilter = 'all';
       self.currentTagFilter = null;
       self.refreshFilterBarState();
@@ -120,6 +128,8 @@ ModalManager.prototype.enterFolder = function (folderId, folderTitle, options) {
     self.updateBookmarkList();
     // 默认选中第一项
     self.keyboardManager.navigateToFirst();
+  }).catch(function () {
+    // 导航已被更新的代次取代，或文件夹内容读取失败
   });
 };
 
@@ -132,6 +142,8 @@ ModalManager.prototype.goBack = function () {
   if (this.uiManager.currentMode !== window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
     return;
   }
+
+  this.folderNavGeneration++;
 
   if (this.navigationStack.length === 0) {
     // 没有历史，回到默认状态
@@ -163,9 +175,7 @@ ModalManager.prototype.goBack = function () {
     this.keyboardManager.navigateToFirst();
   } else if (prevState.type === 'folder') {
     // 返回上一级文件夹
-    this.enterFolder(prevState.folderId, prevState.folderTitle);
-    // enterFolder 会再次 push，需要 pop 掉
-    this.navigationStack.pop();
+    this.enterFolder(prevState.folderId, prevState.folderTitle, { skipHistoryPush: true });
   }
 };
 
@@ -772,6 +782,10 @@ ModalManager.prototype.executeDeleteBookmark = function (bookmark) {
         }
       }
 
+      if (typeof self.buildBookmarkParentMap === 'function') {
+        self.buildBookmarkParentMap();
+      }
+
       // 非文件夹视图下，重新按当前查询构建结果，保证排序/筛选一致
       if (!self.isInFolderView) {
         self.handleSearch(self.lastSearchQuery || '');
@@ -1208,8 +1222,18 @@ ModalManager.prototype.handleConfirm = function () {
  * @param {string} mode - 模式类型
  */
 
+ModalManager.prototype.resetFolderNavigation = function () {
+  this.folderNavGeneration++;
+  this.isInFolderView = false;
+  this.currentFolderId = null;
+  this.currentFolderTitle = null;
+  this.navigationStack = [];
+  this.lastSearchQuery = '';
+};
+
 ModalManager.prototype.setMode = function (mode) {
   this.cancelPendingSearch();
+  this.resetFolderNavigation();
   if (typeof this.closeTagFilterPopover === 'function') {
     this.closeTagFilterPopover();
   }
@@ -1245,6 +1269,7 @@ ModalManager.prototype.setMode = function (mode) {
 
 ModalManager.prototype.toggleMode = function () {
   this.cancelPendingSearch();
+  this.resetFolderNavigation();
   if (typeof this.closeTagFilterPopover === 'function') {
     this.closeTagFilterPopover();
   }

@@ -3,6 +3,7 @@
 ModalManager.prototype.loadFolders = function () {
   var self = this;
   var startTime = performance.now();
+  var loadGeneration = ++this.dataLoadGeneration;
 
   // 显示加载状态
   this.uiManager.showLoadingState('folders');
@@ -44,7 +45,10 @@ ModalManager.prototype.loadFolders = function () {
         return self.maybePruneOrphanTags();
       }).then(function () {
         if (folders.length === 0) {
-          self.uiManager.showEmptyState('folders');
+          if (self.shouldApplyFolderLoadUi(loadGeneration)) {
+            self.clearKeyboardSelection();
+            self.uiManager.showEmptyState('folders');
+          }
           return;
         }
 
@@ -60,6 +64,8 @@ ModalManager.prototype.loadFolders = function () {
 
       // 索引后台空闲时构建（不阻塞首屏）
       self.scheduleBuildIndexes();
+
+      if (!self.shouldApplyFolderLoadUi(loadGeneration)) return;
 
       // 更新键盘管理器的当前项目
       self.keyboardManager.setCurrentItems(self.filteredFolders);
@@ -79,7 +85,9 @@ ModalManager.prototype.loadFolders = function () {
     })
     .catch(function (error) {
       console.error('Failed to load folders:', error);
-      self.handleLoadError('folders', error);
+      if (self.shouldApplyFolderLoadUi(loadGeneration)) {
+        self.handleLoadError('folders', error);
+      }
     });
 };
 
@@ -87,15 +95,23 @@ ModalManager.prototype.loadFolders = function () {
  * 加载书签数据
  */
 
-ModalManager.prototype.loadBookmarks = function () {
+ModalManager.prototype.loadBookmarks = function (options) {
+  options = options || {};
   var self = this;
   var startTime = performance.now();
+  var loadGeneration = ++this.dataLoadGeneration;
 
-  this.uiManager.showLoadingState('bookmarks');
+  var navGeneration = this.folderNavGeneration;
+
+  // 文件夹刷新保留现有列表，数据就绪后再原位更新。
+  if (!this.isInFolderView) {
+    this.uiManager.showLoadingState('bookmarks');
+  }
 
   // 首次进入如果还未加载过文件夹，为书签面包屑预取文件夹信息
   var foldersPromise;
-  if (!this.foldersPrefetched && (!this.allFolders || this.allFolders.length === 0)) {
+  if (options.refreshFolders || this.isInFolderView ||
+    (!this.foldersPrefetched && (!this.allFolders || this.allFolders.length === 0))) {
     foldersPromise = window.SMART_BOOKMARK_API.getAllFolders()
       .then(function (folders) {
         if (folders && Array.isArray(folders)) {
@@ -109,7 +125,7 @@ ModalManager.prototype.loadBookmarks = function () {
     foldersPromise = Promise.resolve();
   }
 
-  Promise.resolve(foldersPromise)
+  return Promise.resolve(foldersPromise)
     .then(function () {
       return window.SMART_BOOKMARK_API.getAllBookmarks();
     })
@@ -121,15 +137,18 @@ ModalManager.prototype.loadBookmarks = function () {
       // 过滤浏览器内部/特殊协议书签（如 edge://、chrome://、about: 等）
       // 这些链接通常无法在当前上下文打开，也不应出现在扩展列表中
       var visibleBookmarks = [];
+      var pruneBookmarkIds = [];
       for (var bi = 0; bi < bookmarks.length; bi++) {
         var bm = bookmarks[bi];
         if (!bm || !bm.url) continue;
+        if (bm.id) pruneBookmarkIds.push(bm.id);
         if (typeof self.isSpecialUrl === 'function' && self.isSpecialUrl(bm.url)) {
           continue;
         }
         visibleBookmarks.push(bm);
       }
 
+      self._pruneBookmarkIds = pruneBookmarkIds;
       self.allBookmarks = visibleBookmarks;
 
       // 构建 parentId → 书签索引（供 enterFolder O(1) 查找）
@@ -171,21 +190,27 @@ ModalManager.prototype.loadBookmarks = function () {
         }
         return self.maybePruneOrphanTags();
       }).then(function () {
-        // console.log('Retrieved ' + bookmarks.length + ' bookmarks');
+        self.clearBreadcrumbCache();
+        self.scheduleBuildIndexes();
+
+        // 刷新期间可能已进入其他文件夹、返回搜索或切换模式。
+        if (!self.shouldApplyBookmarkLoadUi(loadGeneration, navGeneration)) return;
+
+        if (self.isInFolderView) {
+          return self.enterFolder(self.currentFolderId, self.currentFolderTitle, {
+            skipHistoryPush: true,
+            preserveFilters: true
+          });
+        }
 
         if (self.allBookmarks.length === 0) {
+          self.filteredBookmarks = [];
+          self.clearKeyboardSelection();
           self.uiManager.showEmptyState('bookmarks');
           return;
         }
 
-        // 使用空字符串搜索来获取默认视图（包含文件夹和书签，且按规则排序）
         self.filteredBookmarks = self.searchEngine.searchAll('', self.allBookmarks, self.allFolders);
-
-        // 清理面包屑缓存，因为数据已更新
-        self.clearBreadcrumbCache();
-
-        // 索引后台空闲时构建（不阻塞首屏）
-        self.scheduleBuildIndexes();
 
         // 更新键盘管理器的当前项目
         self.keyboardManager.setCurrentItems(self.filteredBookmarks);
@@ -206,8 +231,31 @@ ModalManager.prototype.loadBookmarks = function () {
     })
     .catch(function (error) {
       console.error('Failed to load bookmarks:', error);
-      self.handleLoadError('bookmarks', error);
+      if (self.shouldApplyBookmarkLoadUi(loadGeneration, navGeneration)) {
+        self.handleLoadError('bookmarks', error);
+      }
     });
+};
+
+ModalManager.prototype.clearKeyboardSelection = function () {
+  if (!this.keyboardManager) return;
+  this.keyboardManager.setCurrentItems([]);
+  this.keyboardManager.setSelectedIndex(-1);
+};
+
+ModalManager.prototype.shouldApplyBookmarkLoadUi = function (loadGeneration, navGeneration) {
+  if (loadGeneration !== this.dataLoadGeneration) return false;
+  if (!this.uiManager || !this.uiManager.isModalVisible) return false;
+  if (this.uiManager.currentMode !== window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) return false;
+  if (navGeneration !== this.folderNavGeneration) return false;
+  return true;
+};
+
+ModalManager.prototype.shouldApplyFolderLoadUi = function (loadGeneration) {
+  if (loadGeneration !== this.dataLoadGeneration) return false;
+  if (!this.uiManager || !this.uiManager.isModalVisible) return false;
+  if (this.uiManager.currentMode !== window.SMART_BOOKMARK_CONSTANTS.MODE_FOLDER_SELECT) return false;
+  return true;
 };
 
 /**
@@ -220,9 +268,13 @@ ModalManager.prototype.maybePruneOrphanTags = function () {
   if (!this._folderDataReadyForTagPrune || !this._bookmarkDataReadyForTagPrune) return Promise.resolve();
 
   var validBmIds = [];
-  for (var bi = 0; bi < this.allBookmarks.length; bi++) {
-    if (this.allBookmarks[bi] && this.allBookmarks[bi].id) {
-      validBmIds.push(this.allBookmarks[bi].id);
+  if (this._pruneBookmarkIds && this._pruneBookmarkIds.length > 0) {
+    validBmIds = this._pruneBookmarkIds.slice();
+  } else {
+    for (var bi = 0; bi < this.allBookmarks.length; bi++) {
+      if (this.allBookmarks[bi] && this.allBookmarks[bi].id) {
+        validBmIds.push(this.allBookmarks[bi].id);
+      }
     }
   }
 

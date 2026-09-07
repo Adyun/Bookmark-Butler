@@ -473,8 +473,8 @@ SearchEngine.prototype.search = function (query, folders) {
     indexedResults = this.folderIndex.search(query, 'folders');
   }
 
-  // 条件 fallback：索引未构建或索引结果不足时才执行全量搜索（兼顾中文搜索完整性）
-  if (!this.indexBuilt || indexedResults.length < 3) {
+  // 条件 fallback：索引未构建、结果不足或多关键词时执行全量搜索
+  if (this.shouldUseFallbackSearch(query, indexedResults)) {
     fallbackResults = this.fallbackSearch(query, folders, 'folders');
   }
 
@@ -507,8 +507,8 @@ SearchEngine.prototype.searchBookmarks = function (query, bookmarks) {
     indexedResults = this.bookmarkIndex.search(query, 'bookmarks');
   }
 
-  // 条件 fallback：索引未构建或索引结果不足时才执行全量搜索（兼顾中文搜索完整性）
-  if (!this.indexBuilt || indexedResults.length < 3) {
+  // 条件 fallback：索引未构建、结果不足或多关键词时执行全量搜索
+  if (this.shouldUseFallbackSearch(query, indexedResults)) {
     fallbackResults = this.fallbackSearch(query, bookmarks, 'bookmarks');
   }
 
@@ -516,6 +516,15 @@ SearchEngine.prototype.searchBookmarks = function (query, bookmarks) {
   var combinedResults = this.combineSearchResults(indexedResults, fallbackResults);
 
   return combinedResults;
+};
+
+SearchEngine.prototype.shouldUseFallbackSearch = function (query, indexedResults) {
+  if (!this.indexBuilt) return true;
+  if (!indexedResults || indexedResults.length < 3) return true;
+  var trimmed = (query || '').trim();
+  if (!trimmed) return false;
+  if (/\s/.test(trimmed)) return true;
+  return false;
 };
 
 /**
@@ -551,6 +560,7 @@ SearchEngine.prototype.fallbackSearch = function (query, items, type) {
       itemWithScore.bookmarkCount = item.bookmarkCount;
       itemWithScore.subFolderCount = item.subFolderCount;
       itemWithScore.activity = item.activity;
+      itemWithScore.parentId = item.parentId;
     } else {
       itemWithScore.url = item.url;
       itemWithScore.parentId = item.parentId;

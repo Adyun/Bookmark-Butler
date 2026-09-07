@@ -141,12 +141,13 @@
         }
       }
       var pathname = urlObj.pathname.replace(/\/+$/, '') || '';
-      return hostname + pathname;
+      var search = urlObj.search || '';
+      return hostname + pathname + search;
     } catch (e) {
       return url.toLowerCase()
         .replace(/^https?:\/\//, '')
         .replace(/^www\./, '')
-        .replace(/[?#].*$/, '')
+        .replace(/#.*$/, '')
         .replace(/\/+$/, '');
     }
   };

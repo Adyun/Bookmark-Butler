@@ -34,6 +34,8 @@ ModalManager.prototype.handleSearch = function (query) {
         window.SMART_BOOKMARK_QUERY_HISTORY.getBatchBoostScores(queryTrimmed, bookmarkIds)
           .then(function (boostScores) {
             if (searchGeneration !== self.searchGeneration ||
+              self.isInFolderView ||
+              !self.isModalVisible() ||
               self.uiManager.currentMode !== window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
               return;
             }
@@ -45,6 +47,9 @@ ModalManager.prototype.handleSearch = function (query) {
                 item.score = (item.score || 0) + boost;
               }
             }
+            if (searchGeneration !== self.searchGeneration || self.isInFolderView) {
+              return;
+            }
             // 重新排序：文件夹在前，书签在后，各自按分数排序
             self.filteredBookmarks.sort(function (a, b) {
               if (a.itemType !== b.itemType) {
@@ -52,6 +57,9 @@ ModalManager.prototype.handleSearch = function (query) {
               }
               return (b.score || 0) - (a.score || 0);
             });
+            if (searchGeneration !== self.searchGeneration || self.isInFolderView) {
+              return;
+            }
             // 更新显示
             self.keyboardManager.setCurrentItems(self.filteredBookmarks);
             self.updateBookmarkList();

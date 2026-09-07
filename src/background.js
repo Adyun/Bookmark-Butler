@@ -258,7 +258,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // 页面导航时，旧文档中的 content script 会失效；及时清掉陈旧注入状态
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!changeInfo) return;
-  if (changeInfo.status === 'loading' || typeof changeInfo.url === 'string') {
+  if (changeInfo.status === 'loading') {
     clearContentScriptState(tabId, 'Tab navigated before the content script became ready.');
   }
 });
@@ -481,8 +481,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // 处理来自fallback页面的消息
   if (request.action === "openNewTab") {
+    const fallbackUrl = chrome.runtime.getURL('fallback.html');
+    const senderUrl = sender && sender.url ? sender.url.split('?')[0] : '';
+    if (senderUrl !== fallbackUrl) {
+      sendResponse({ status: "error", message: "Unauthorized" });
+      return;
+    }
+
+    const requestedUrl = request.url || 'https://www.bing.com';
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(requestedUrl);
+    } catch (e) {
+      sendResponse({ status: "error", message: "Invalid URL" });
+      return;
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      sendResponse({ status: "error", message: "Unsupported URL protocol" });
+      return;
+    }
+
     chrome.tabs.create({
-      url: request.url || 'https://www.bing.com',
+      url: parsedUrl.href,
       active: true
     }, function (tab) {
       if (chrome.runtime.lastError) {
@@ -532,14 +552,22 @@ function broadcastBookmarksChanged(reason, payload) {
   try {
     invalidatePersistentCache();
     var message = { action: 'bookmarksChanged', reason: reason, payload: payload };
-    for (const tabId of loadedTabs) {
-      try {
-        chrome.tabs.sendMessage(tabId, message)
-          .catch(() => { loadedTabs.delete(tabId); });
-      } catch (e) {
-        loadedTabs.delete(tabId);
+
+    chrome.tabs.query({}, function (tabs) {
+      if (chrome.runtime.lastError || !tabs || tabs.length === 0) {
+        for (const tabId of loadedTabs) {
+          chrome.tabs.sendMessage(tabId, message).catch(() => { loadedTabs.delete(tabId); });
+        }
+        return;
       }
-    }
+
+      for (const tab of tabs) {
+        if (!tab || typeof tab.id !== 'number') continue;
+        chrome.tabs.sendMessage(tab.id, message)
+          .then(() => { loadedTabs.add(tab.id); })
+          .catch(() => { loadedTabs.delete(tab.id); });
+      }
+    });
   } catch (e) {
     console.warn('Failed to broadcast bookmarksChanged:', e);
   }
@@ -662,6 +690,7 @@ function isRestrictedUrl(url) {
     return true;
   }
 
+  const lower = url.toLowerCase();
   const restrictedProtocols = [
     'chrome://',
     'chrome-extension://',
@@ -669,10 +698,40 @@ function isRestrictedUrl(url) {
     'about:',
     'edge://',
     'opera://',
-    'file://'
+    'file://',
+    'view-source:'
   ];
 
-  return restrictedProtocols.some(protocol => url.startsWith(protocol));
+  if (restrictedProtocols.some(protocol => lower.startsWith(protocol))) {
+    return true;
+  }
+
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'chromewebstore.google.com' || host.endsWith('.chromewebstore.google.com')) {
+      return true;
+    }
+    if (host === 'microsoftedge.microsoft.com' && lower.includes('/addons')) {
+      return true;
+    }
+    if (host === 'addons.opera.com' || host === 'addons.mozilla.org') {
+      return true;
+    }
+  } catch (e) {
+    return false;
+  }
+
+  return false;
+}
+
+function isInjectionBlockedError(error) {
+  const msg = getErrorMessage(error).toLowerCase();
+  return msg.includes('cannot access contents of url') ||
+    msg.includes('extensions gallery cannot be scripted') ||
+    msg.includes('the extensions gallery') ||
+    msg.includes('cannot be scripted') ||
+    msg.includes('cannot access a chrome://') ||
+    (msg.includes('cannot access') && msg.includes('url'));
 }
 
 /**
@@ -788,6 +847,7 @@ async function injectContentScript(tabId, options) {
 
   try {
     const readyPromise = waitForContentScriptReady(tabId, settings.readyTimeoutMs);
+    readyPromise.catch(() => { });
 
     await chrome.scripting.executeScript({
       target: { tabId: tabId },
@@ -800,7 +860,8 @@ async function injectContentScript(tabId, options) {
     return { ready: true, injected: true };
   } catch (error) {
     console.error("Failed to inject content script:", getErrorMessage(error));
-    if (getErrorMessage(error).includes('Cannot access contents of url')) {
+    settlePendingReadyWaiters(tabId, 'reject', error instanceof Error ? error : new Error(getErrorMessage(error)));
+    if (isInjectionBlockedError(error)) {
       showNotificationFallback();
     }
     return { ready: false, injected: false };
@@ -811,7 +872,6 @@ async function injectContentScript(tabId, options) {
 chrome.action.onClicked.addListener((tab) => {
   console.log("Extension icon clicked for tab:", tab.id, tab.url);
 
-  // 向内容脚本发送消息以打开书签Modal
   sendMessageToContentScript(tab.id, {
     action: "openBookmarkModal",
     pageInfo: {
@@ -820,5 +880,8 @@ chrome.action.onClicked.addListener((tab) => {
     }
   }).catch((error) => {
     console.error("Failed to open bookmark modal:", getErrorMessage(error));
+    if (isRestrictedUrl(tab.url) || isInjectionBlockedError(error)) {
+      showNotificationFallback();
+    }
   });
 });

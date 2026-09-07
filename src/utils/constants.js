@@ -42,7 +42,7 @@ var DARK_MODE_LIGHT = 'light';
 var DARK_MODE_DARK = 'dark';
 
 // Dark mode toggle element ID
-var DARK_MODE_TOGGLE_ID = 'smart-bookmark-dark-mode-toggle';
+var DARK_MODE_TOGGLE_ID = 'smart-bookmark-mode-toggle';
 
 // Modes
 var MODE_BOOKMARK_SEARCH = 'bookmark-search';

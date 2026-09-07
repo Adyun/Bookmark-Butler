@@ -50,6 +50,7 @@ ModalManager.prototype.updateBookmarkList = function () {
     if (this.bookmarkVirtualScroller && this.bookmarkVirtualScroller.contentContainer) {
       this.bookmarkVirtualScroller.contentContainer.remove();
     }
+    this.clearKeyboardSelection();
     this.uiManager.showNoResultsState('bookmarks');
     return;
   }
@@ -59,6 +60,7 @@ ModalManager.prototype.updateBookmarkList = function () {
     if (this.bookmarkVirtualScroller && this.bookmarkVirtualScroller.contentContainer) {
       this.bookmarkVirtualScroller.contentContainer.remove();
     }
+    this.clearKeyboardSelection();
     this.uiManager.showEmptyState('bookmarks');
     return;
   }
@@ -69,9 +71,15 @@ ModalManager.prototype.updateBookmarkList = function () {
   var itemsToRender = filtered.slice();
   if (window.SMART_BOOKMARK_PINS) {
     if (!hasSearchQuery) {
-      itemsToRender = window.SMART_BOOKMARK_PINS.applyPinOrdering(itemsToRender, 'bookmarks');
-    } else if (window.SMART_BOOKMARK_PINS.hasAnyPinned(itemsToRender, 'bookmarks')) {
-      itemsToRender = window.SMART_BOOKMARK_PINS.promotePinnedPreserveOrder(itemsToRender, 'bookmarks');
+      itemsToRender = window.SMART_BOOKMARK_PINS.applyMixedPinOrdering
+        ? window.SMART_BOOKMARK_PINS.applyMixedPinOrdering(itemsToRender)
+        : window.SMART_BOOKMARK_PINS.applyPinOrdering(itemsToRender, 'bookmarks');
+    } else if (window.SMART_BOOKMARK_PINS.hasAnyPinnedMixed
+      ? window.SMART_BOOKMARK_PINS.hasAnyPinnedMixed(itemsToRender)
+      : window.SMART_BOOKMARK_PINS.hasAnyPinned(itemsToRender, 'bookmarks')) {
+      itemsToRender = window.SMART_BOOKMARK_PINS.promotePinnedMixedPreserveOrder
+        ? window.SMART_BOOKMARK_PINS.promotePinnedMixedPreserveOrder(itemsToRender)
+        : window.SMART_BOOKMARK_PINS.promotePinnedPreserveOrder(itemsToRender, 'bookmarks');
     }
   }
   // 保持键盘导航与渲染顺序一致
@@ -129,6 +137,7 @@ ModalManager.prototype.updateFolderList = function () {
     if (this.folderVirtualScroller && this.folderVirtualScroller.contentContainer) {
       this.folderVirtualScroller.contentContainer.remove();
     }
+    this.clearKeyboardSelection();
     this.uiManager.showNoResultsState('folders');
     return;
   }
@@ -138,6 +147,7 @@ ModalManager.prototype.updateFolderList = function () {
     if (this.folderVirtualScroller && this.folderVirtualScroller.contentContainer) {
       this.folderVirtualScroller.contentContainer.remove();
     }
+    this.clearKeyboardSelection();
     this.uiManager.showEmptyState('folders');
     return;
   }
@@ -344,13 +354,14 @@ ModalManager.prototype.attachPinActionButton = function (itemEl, itemType, itemI
 
       var searchInput = self.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
       var hasSearchQuery = !!(searchInput && searchInput.value.trim() !== '');
+      var inBookmarkMode = self.uiManager && self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH;
       if (!hasSearchQuery) {
-        if (itemType === 'folders') self.updateFolderList();
-        else self.updateBookmarkList();
-      } else if (itemType === 'folders' && self.folderVirtualScroller) {
-        self.folderVirtualScroller.forceUpdate();
-      } else if (itemType === 'bookmarks' && self.bookmarkVirtualScroller) {
+        if (inBookmarkMode) self.updateBookmarkList();
+        else self.updateFolderList();
+      } else if (inBookmarkMode && self.bookmarkVirtualScroller) {
         self.bookmarkVirtualScroller.forceUpdate();
+      } else if (self.folderVirtualScroller) {
+        self.folderVirtualScroller.forceUpdate();
       }
     });
   });
@@ -504,12 +515,14 @@ ModalManager.prototype.renderBookmarkItem = function (bookmark, index, hasSearch
 
     // 文件夹点击进入
     item.addEventListener('click', function (e) {
-      // 点击标签时不进入文件夹，由列表层事件委托处理标签筛选
-      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.smart-bookmark-tag')) {
-        return;
+      if (e.target && typeof e.target.closest === 'function') {
+        if (e.target.closest('.smart-bookmark-tag') || e.target.closest('.smart-bookmark-item-actions')) {
+          return;
+        }
       }
       self.enterFolder(bookmark.id, bookmark.title);
     });
+    this.attachPinActionButton(item, 'folders', bookmark.id);
     this.bindFolderContextMenu(item, bookmark);
   } else {
     // 渲染书签

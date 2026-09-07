@@ -38,6 +38,9 @@ function ModalManager() {
   this.currentFolderId = null;      // 当前浏览的文件夹ID
   this.isInFolderView = false;      // 是否在文件夹视图中
   this.lastSearchQuery = '';        // 上次搜索词
+  this.folderNavGeneration = 0;     // 进入/返回文件夹的异步代次
+  this.dataLoadGeneration = 0;      // loadBookmarks / loadFolders 的异步代次
+  this._pruneBookmarkIds = [];      // 未过滤特殊协议的书签 id，供孤儿标签清理
 
   // 标签筛选器状态
   this.currentFilter = 'all';       // 当前筛选类型
@@ -390,7 +393,8 @@ ModalManager.prototype.bindEvents = function () {
   for (var i = 0; i < languageOptions.length; i++) {
     addEventListenerFn(languageOptions[i], 'click', function (e) {
       e.stopPropagation();
-      var language = e.target.getAttribute('data-language');
+      var option = e.target && e.target.closest ? e.target.closest('[data-language]') : e.currentTarget;
+      var language = option && option.getAttribute('data-language');
       if (language) {
         self.languageManager.setLanguage(language);
         self.closeAllDropdowns();
@@ -403,7 +407,8 @@ ModalManager.prototype.bindEvents = function () {
   for (var j = 0; j < modeOptions.length; j++) {
     addEventListenerFn(modeOptions[j], 'click', function (e) {
       e.stopPropagation();
-      var mode = e.target.getAttribute('data-mode');
+      var option = e.target && e.target.closest ? e.target.closest('[data-mode]') : e.currentTarget;
+      var mode = option && option.getAttribute('data-mode');
       if (mode) {
         self.themeManager.setDarkMode(mode);
         self.closeAllDropdowns();
@@ -416,7 +421,8 @@ ModalManager.prototype.bindEvents = function () {
   for (var k = 0; k < themeOptions.length; k++) {
     addEventListenerFn(themeOptions[k], 'click', function (e) {
       e.stopPropagation();
-      var theme = e.target.getAttribute('data-theme');
+      var option = e.target && e.target.closest ? e.target.closest('[data-theme]') : e.currentTarget;
+      var theme = option && option.getAttribute('data-theme');
       if (theme) {
         self.themeManager.setTheme(theme);
         self.closeAllDropdowns();
@@ -728,6 +734,9 @@ ModalManager.prototype.hide = function () {
     this.dismissContextMenu();
   }
   this.isDuplicateCheckInProgress = false;
+  this.cancelPendingSearch();
+  this.folderNavGeneration++;
+  this.dataLoadGeneration++;
   this.uiManager.hideModal();
   this.keyboardManager.setModalVisible(false);
   this.currentPageInfo = null;
@@ -804,24 +813,19 @@ ModalManager.prototype.isModalVisible = function () {
  */
 
 ModalManager.prototype.toggleDropdown = function (dropdownId) {
-  // console.log('切换下拉菜单:', dropdownId);
+  var dropdown = this.getRoot().getElementById(dropdownId);
+  var wasOpen = !!(dropdown && dropdown.classList.contains('show'));
 
-  // 先关闭所有其他下拉菜单
   this.closeAllDropdowns();
 
-  // 切换目标下拉菜单
-  var dropdown = this.getRoot().getElementById(dropdownId);
-  if (dropdown) {
-    var hasShowClass = dropdown.classList.contains('show');
-    if (hasShowClass) {
-      dropdown.classList.remove('show');
-      // console.log('下拉菜单', dropdownId, '已关闭');
-    } else {
-      dropdown.classList.add('show');
-      // console.log('下拉菜单', dropdownId, '已打开');
-    }
-  } else {
+  if (!dropdown) {
     console.warn('找不到下拉菜单:', dropdownId);
+    return;
+  }
+
+  if (!wasOpen) {
+    dropdown.classList.add('show');
+    dropdown.style.display = '';
   }
 };
 
@@ -955,6 +959,9 @@ ModalManager.prototype.cleanup = function () {
   }
   if (this.keyboardManager) {
     this.keyboardManager.cleanup();
+  }
+  if (this.languageManager && typeof this.languageManager.cleanup === 'function') {
+    this.languageManager.cleanup();
   }
 
   // 清理虚拟滚动器

@@ -123,6 +123,72 @@
     return savePins(inMemoryPins).then(function() { return pinnedNow; });
   }
 
+  function getPinTypeForItem(item) {
+    if (item && (item.itemType === 'folder' || item.itemType === 'folders')) return 'folders';
+    return 'bookmarks';
+  }
+
+  function getPinTableForItem(item) {
+    return getPinTypeForItem(item) === 'folders' ? inMemoryPins.folders : inMemoryPins.bookmarks;
+  }
+
+  function applyMixedPinOrdering(items) {
+    if (!Array.isArray(items) || items.length === 0) return items || [];
+    var backItems = [];
+    var rest = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].itemType === 'back') backItems.push(items[i]);
+      else rest.push(items[i]);
+    }
+    var pinned = [];
+    var unpinned = [];
+    for (var j = 0; j < rest.length; j++) {
+      var itm = rest[j];
+      var table = getPinTableForItem(itm);
+      var id = itm && itm.id;
+      if (id != null && table && table[id]) pinned.push(itm);
+      else unpinned.push(itm);
+    }
+    if (pinned.length === 0) return items.slice();
+    pinned.sort(function (a, b) {
+      var at = (getPinTableForItem(a)[a.id] || 0);
+      var bt = (getPinTableForItem(b)[b.id] || 0);
+      return bt - at;
+    });
+    return backItems.concat(pinned, unpinned);
+  }
+
+  function hasAnyPinnedMixed(items) {
+    if (!Array.isArray(items) || items.length === 0) return false;
+    for (var i = 0; i < items.length; i++) {
+      var itm = items[i];
+      if (!itm || itm.itemType === 'back') continue;
+      var table = getPinTableForItem(itm);
+      if (itm.id != null && table && table[itm.id]) return true;
+    }
+    return false;
+  }
+
+  function promotePinnedMixedPreserveOrder(items) {
+    if (!Array.isArray(items) || items.length === 0) return items || [];
+    var backItems = [];
+    var pinned = [];
+    var unpinned = [];
+    for (var i = 0; i < items.length; i++) {
+      var itm = items[i];
+      if (itm && itm.itemType === 'back') {
+        backItems.push(itm);
+        continue;
+      }
+      var table = getPinTableForItem(itm);
+      var id = itm && itm.id;
+      if (id != null && table && table[id]) pinned.push(itm);
+      else unpinned.push(itm);
+    }
+    if (pinned.length === 0) return items.slice();
+    return backItems.concat(pinned, unpinned);
+  }
+
   function applyPinOrdering(items, type) {
     if (!Array.isArray(items) || items.length === 0) return items || [];
     var table = type === 'folders' ? inMemoryPins.folders : inMemoryPins.bookmarks;
@@ -180,8 +246,11 @@
     getPinnedAt: getPinnedAt,
     togglePin: togglePin,
     applyPinOrdering: applyPinOrdering,
+    applyMixedPinOrdering: applyMixedPinOrdering,
     hasAnyPinned: hasAnyPinned,
+    hasAnyPinnedMixed: hasAnyPinnedMixed,
     promotePinnedPreserveOrder: promotePinnedPreserveOrder,
+    promotePinnedMixedPreserveOrder: promotePinnedMixedPreserveOrder,
     hasLoaded: function() { return hasLoaded; },
     addChangeListener: function(cb) { if (typeof cb === 'function') listeners.push(cb); }
   };

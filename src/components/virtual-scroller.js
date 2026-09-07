@@ -389,6 +389,8 @@ VirtualScroller.prototype.setSelectedIndex = function (index) {
 VirtualScroller.prototype.forceUpdate = function () {
   this.updateContainerHeight();
   this.updateVisibleRange();
+  this.lastStartIndex = -1;
+  this.lastEndIndex = -1;
   this.render();
 };
 

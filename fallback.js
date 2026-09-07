@@ -41,9 +41,21 @@ function formatText(language, key, vars) {
     var text = getText(language, key);
     var values = vars || {};
     Object.keys(values).forEach(function (name) {
-        text = text.replace(new RegExp('\\{' + name + '\\}', 'g'), String(values[name]));
+        text = text.replace(new RegExp('\\{' + name + '\\}', 'g'), escapeHtml(String(values[name])));
     });
     return text;
+}
+
+function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, function (ch) {
+        return ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        })[ch];
+    });
 }
 
 function applyTranslations(language) {

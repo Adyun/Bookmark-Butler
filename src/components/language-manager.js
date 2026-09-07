@@ -321,7 +321,10 @@ LanguageManager.prototype.saveLanguageToStorage = function (language) {
 LanguageManager.prototype.setupStorageChangeListener = function () {
   if (!(typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged)) return;
   var self = this;
-  chrome.storage.onChanged.addListener(function (changes, areaName) {
+  if (this._storageChangeHandler) {
+    chrome.storage.onChanged.removeListener(this._storageChangeHandler);
+  }
+  this._storageChangeHandler = function (changes, areaName) {
     if (areaName !== 'local') return;
     if (changes && changes.smartBookmarkLanguage && typeof changes.smartBookmarkLanguage.newValue !== 'undefined') {
       var newLang = changes.smartBookmarkLanguage.newValue;
@@ -330,7 +333,8 @@ LanguageManager.prototype.setupStorageChangeListener = function () {
         self.updateUI();
       }
     }
-  });
+  };
+  chrome.storage.onChanged.addListener(this._storageChangeHandler);
 };
 
 /**
@@ -677,6 +681,13 @@ LanguageManager.prototype.updateThemeDropdown = function () {
  */
 LanguageManager.prototype.getCurrentLanguage = function () {
   return this.currentLanguage;
+};
+
+LanguageManager.prototype.cleanup = function () {
+  if (this._storageChangeHandler && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.removeListener(this._storageChangeHandler);
+    this._storageChangeHandler = null;
+  }
 };
 
 // 将类附加到全局window对象

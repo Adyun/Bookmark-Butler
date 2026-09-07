@@ -22,6 +22,12 @@ ThemeManager.prototype.getRoot = function () {
   return window.getSmartBookmarkRoot();
 };
 
+ThemeManager.prototype.getModeDropdown = function () {
+  var root = this.getRoot();
+  return root.getElementById('smart-bookmark-mode-dropdown') ||
+    root.getElementById('smart-bookmark-dark-mode-dropdown');
+};
+
 /**
  * 初始化主题管理器 - 重写版本
  */
@@ -180,7 +186,10 @@ ThemeManager.prototype.setupStorageChangeListener = function () {
     return;
   }
   var self = this;
-  chrome.storage.onChanged.addListener(function (changes, areaName) {
+  if (this._storageChangeHandler && chrome.storage.onChanged.removeListener) {
+    chrome.storage.onChanged.removeListener(this._storageChangeHandler);
+  }
+  this._storageChangeHandler = function (changes, areaName) {
     if (areaName !== 'local') return;
     var dmKey = window.SMART_BOOKMARK_CONSTANTS.DARK_MODE_STORAGE_KEY;
     if (changes && changes[dmKey] && typeof changes[dmKey].newValue !== 'undefined') {
@@ -193,7 +202,8 @@ ThemeManager.prototype.setupStorageChangeListener = function () {
       self.applyThemeColor();
       self.updateDropdownSelection();
     }
-  });
+  };
+  chrome.storage.onChanged.addListener(this._storageChangeHandler);
 };
 
 /**
@@ -328,7 +338,7 @@ ThemeManager.prototype.applyDarkMode = function () {
  * 更新下拉菜单中的选中状态（包括深色模式和主题色）
  */
 ThemeManager.prototype.updateDropdownSelection = function () {
-  var options = this.getRoot().querySelectorAll('.smart-bookmark-dark-mode-option');
+  var options = this.getRoot().querySelectorAll('.smart-bookmark-control-option[data-mode], .smart-bookmark-control-option[data-theme], .smart-bookmark-dark-mode-option');
   var currentMode = this.darkMode;
   var currentTheme = this.themeColor;
 
@@ -398,7 +408,7 @@ ThemeManager.prototype.updateDarkModeToggleIcon = function () {
  * 确保下拉菜单初始状态正确
  */
 ThemeManager.prototype.ensureDropdownInitialState = function () {
-  var dropdown = this.getRoot().getElementById('smart-bookmark-dark-mode-dropdown');
+  var dropdown = this.getModeDropdown();
   if (!dropdown) return;
 
   // 强制移除show类，确保初始状态是隐藏的
@@ -412,7 +422,7 @@ ThemeManager.prototype.ensureDropdownInitialState = function () {
 ThemeManager.prototype.toggleDarkModeDropdown = function () {
   console.log('ThemeManager.toggleDarkModeDropdown called');
 
-  var dropdown = this.getRoot().getElementById('smart-bookmark-dark-mode-dropdown');
+  var dropdown = this.getModeDropdown();
 
   if (!dropdown) {
     console.error('Dropdown element not found!');
@@ -494,7 +504,7 @@ ThemeManager.prototype.handleDarkModeSelect = function (mode) {
   }
 
   // 关闭下拉菜单
-  var dropdown = this.getRoot().getElementById('smart-bookmark-dark-mode-dropdown');
+  var dropdown = this.getModeDropdown();
   if (dropdown) {
     dropdown.classList.remove('show');
   }
@@ -508,7 +518,7 @@ ThemeManager.prototype.handleThemeColorSelect = function (themeColor) {
   this.saveThemeColorSetting(themeColor);
 
   // 关闭下拉菜单
-  var dropdown = this.getRoot().getElementById('smart-bookmark-dark-mode-dropdown');
+  var dropdown = this.getModeDropdown();
   if (dropdown) {
     dropdown.classList.remove('show');
   }
@@ -553,8 +563,8 @@ ThemeManager.prototype.tryBindEvents = function (addEventListenerFn, retryCount)
 
   // 查找元素
   var toggleButton = this.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.DARK_MODE_TOGGLE_ID);
-  var dropdown = this.getRoot().getElementById('smart-bookmark-dark-mode-dropdown');
-  var options = this.getRoot().querySelectorAll('.smart-bookmark-dark-mode-option');
+  var dropdown = this.getModeDropdown();
+  var options = this.getRoot().querySelectorAll('.smart-bookmark-control-option[data-mode], .smart-bookmark-dark-mode-option');
 
   console.log('DOM elements found:', {
     toggleButton: !!toggleButton,
@@ -682,13 +692,15 @@ ThemeManager.prototype.forceReapplyTheme = function () {
  * 清理主题管理器
  */
 ThemeManager.prototype.cleanup = function () {
-  // 停止监听系统主题变化
   this.stopSystemThemeListener();
 
-  // 清理事件监听器
+  if (this._storageChangeHandler && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.removeListener(this._storageChangeHandler);
+    this._storageChangeHandler = null;
+  }
+
   this.eventListeners = [];
 
-  // 重置状态
   this.darkMode = null;
   this.isInitialized = false;
   this.dropdownElement = null;

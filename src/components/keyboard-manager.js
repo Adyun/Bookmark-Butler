@@ -78,6 +78,9 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
   // 如果焦点在搜索框中，且按下了Escape键，关闭模态框
   var activeElement = (root && root.activeElement) || document.activeElement;
   if (activeElement === searchInput && e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
     if (this.onModalClose) {
       this.onModalClose();
     }
@@ -87,6 +90,9 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
   // 处理不同的按键
   switch (e.key) {
     case 'Escape':
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
       if (this.onModalClose) {
         this.onModalClose();
       }
@@ -175,12 +181,15 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
       break;
 
     case 'Tab':
-      // 书签搜索模式下始终拦截 Tab 键，防止焦点跳转
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
       if (this.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
-        e.preventDefault();
         if (this.onFilterCycle) {
           this.onFilterCycle(e.shiftKey ? -1 : 1);
         }
+      } else {
+        this.trapFocus(!!e.shiftKey);
       }
       break;
 
@@ -202,6 +211,39 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
     default:
       // 其他按键不处理
       break;
+  }
+};
+
+KeyboardManager.prototype.isFocusableVisible = function (element) {
+  if (!element) return false;
+  if (element.disabled) return false;
+  if (element.getAttribute && element.getAttribute('aria-hidden') === 'true') return false;
+  var style = window.getComputedStyle(element);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  return element.getClientRects().length > 0;
+};
+
+KeyboardManager.prototype.trapFocus = function (shiftKey) {
+  var root = this.getRoot();
+  var modal = root && root.getElementById(window.SMART_BOOKMARK_CONSTANTS.MODAL_ID);
+  if (!modal) return;
+
+  var candidates = modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])');
+  var list = [];
+  for (var i = 0; i < candidates.length; i++) {
+    if (this.isFocusableVisible(candidates[i])) list.push(candidates[i]);
+  }
+  if (list.length === 0) return;
+
+  var active = (root && root.activeElement) || document.activeElement;
+  var idx = list.indexOf(active);
+  if (shiftKey) {
+    idx = idx <= 0 ? list.length - 1 : idx - 1;
+  } else {
+    idx = (idx < 0 || idx >= list.length - 1) ? 0 : idx + 1;
+  }
+  if (typeof list[idx].focus === 'function') {
+    list[idx].focus();
   }
 };
 
