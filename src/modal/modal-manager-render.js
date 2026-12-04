@@ -1,8 +1,46 @@
 // Modal Manager Render - Smart Bookmark Extension
 
-ModalManager.prototype.updateBookmarkList = function () {
+ModalManager.prototype.findMatchingItemIndex = function (items, targetItem) {
+  if (!Array.isArray(items) || !targetItem) return -1;
+  for (var i = 0; i < items.length; i++) {
+    var candidate = items[i];
+    if (!candidate) continue;
+    if (candidate.id === targetItem.id && candidate.itemType === targetItem.itemType) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+ModalManager.prototype.applyPostRenderSelection = function (itemsToRender, options, prevSelectedItem) {
+  if (!this.keyboardManager) return;
+  var preserveSelection = !!(options && options.preserveSelection);
+  if (preserveSelection) {
+    var preservedIndex = this.findMatchingItemIndex(itemsToRender, prevSelectedItem);
+    if (preservedIndex >= 0) {
+      this.keyboardManager.setSelectedIndex(preservedIndex, { scroll: false });
+    } else {
+      this.keyboardManager.setSelectedIndex(-1, { scroll: false });
+    }
+    return;
+  }
+
+  var currentCount = this.keyboardManager.currentItems ? this.keyboardManager.currentItems.length : 0;
+  if (currentCount > 0) {
+    this.keyboardManager.setSelectedIndex(0);
+  } else {
+    this.keyboardManager.setSelectedIndex(-1);
+  }
+};
+
+ModalManager.prototype.updateBookmarkList = function (options) {
   var bookmarkList = this.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.BOOKMARK_LIST_ID);
   if (!bookmarkList) return;
+
+  var prevSelectedItem = options && options.preserveSelection &&
+    this.keyboardManager && typeof this.keyboardManager.getSelectedItem === 'function'
+    ? this.keyboardManager.getSelectedItem()
+    : null;
 
   var searchInput = this.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
   var hasSearchQuery = searchInput && searchInput.value.trim() !== '';
@@ -88,26 +126,22 @@ ModalManager.prototype.updateBookmarkList = function () {
   // 使用虚拟滚动渲染书签列表
   this.renderBookmarkListWithVirtualScroll(bookmarkList, hasSearchQuery, itemsToRender);
 
-  // 渲染后自动选中第一项
-  var self = this;
-  setTimeout(function () {
-    // 使用当前键盘管理器中的项目数量来判断，避免闭包中的 itemsToRender 过时
-    var currentCount = self.keyboardManager.currentItems.length;
-    if (currentCount > 0) {
-      self.keyboardManager.setSelectedIndex(0);
-    } else {
-      self.keyboardManager.setSelectedIndex(-1);
-    }
-  }, 50);
+  // 渲染完成后同步更新选中状态（避免硬编码延迟抢占用户按键或跳回顶部）
+  this.applyPostRenderSelection(itemsToRender, options, prevSelectedItem);
 };
 
 /**
  * 更新文件夹列表显示
  */
 
-ModalManager.prototype.updateFolderList = function () {
+ModalManager.prototype.updateFolderList = function (options) {
   var folderList = this.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.FOLDER_LIST_ID);
   if (!folderList) return;
+
+  var prevSelectedItem = options && options.preserveSelection &&
+    this.keyboardManager && typeof this.keyboardManager.getSelectedItem === 'function'
+    ? this.keyboardManager.getSelectedItem()
+    : null;
 
   var searchInput = this.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
   var hasSearchQuery = searchInput && searchInput.value.trim() !== '';
@@ -167,19 +201,8 @@ ModalManager.prototype.updateFolderList = function () {
   // 使用虚拟滚动渲染文件夹列表
   this.renderFolderListWithVirtualScroll(folderList, hasSearchQuery, itemsToRender);
 
-  // 渲染后自动选中第一项（与 updateBookmarkList 保持一致）
-  // 修复 Bug: renderFolderListWithVirtualScroll 内部的 setCurrentItems 会重置
-  // keyboardManager.selectedIndex 为 -1，导致按 Enter 时 handleKeyDown 因
-  // selectedIndex < 0 而跳过 onConfirm 调用，尽管视觉上第一项仍显示为选中状态
-  var self = this;
-  setTimeout(function () {
-    var currentCount = self.keyboardManager.currentItems.length;
-    if (currentCount > 0) {
-      self.keyboardManager.setSelectedIndex(0);
-    } else {
-      self.keyboardManager.setSelectedIndex(-1);
-    }
-  }, 50);
+  // 渲染完成后同步更新选中状态（避免硬编码延迟导致 Enter 失效或跳回顶部）
+  this.applyPostRenderSelection(itemsToRender, options, prevSelectedItem);
 };
 
 /**
@@ -356,8 +379,8 @@ ModalManager.prototype.attachPinActionButton = function (itemEl, itemType, itemI
       var hasSearchQuery = !!(searchInput && searchInput.value.trim() !== '');
       var inBookmarkMode = self.uiManager && self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH;
       if (!hasSearchQuery) {
-        if (inBookmarkMode) self.updateBookmarkList();
-        else self.updateFolderList();
+        if (inBookmarkMode) self.updateBookmarkList({ preserveSelection: true });
+        else self.updateFolderList({ preserveSelection: true });
       } else if (inBookmarkMode && self.bookmarkVirtualScroller) {
         self.bookmarkVirtualScroller.forceUpdate();
       } else if (self.folderVirtualScroller) {

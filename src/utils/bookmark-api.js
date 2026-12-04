@@ -8,6 +8,9 @@ var cache = {
     bookmarks: null,
     foldersLastFetch: 0,
     bookmarksLastFetch: 0,
+    foldersFetchGeneration: 0,
+    bookmarksFetchGeneration: 0,
+    invalidationGeneration: 0,
     ttl: 60000, // 1分钟内存缓存
     version: 0 // 缓存版本号，用于检测数据变化
   },
@@ -99,11 +102,20 @@ function savePersistentCache(data) {
       version: data.version || 0
     };
 
-    // 尝试保存到 chrome.storage
+    // 尝试保存到 chrome.storage（处理回调 lastError 与 Promise 拒绝，避免配额超限时未捕获异常）
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.set({
+      var maybePromise = chrome.storage.local.set({
         'smart_bookmark_cache': cacheData
+      }, function () {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn('Failed to persist bookmark cache:', chrome.runtime.lastError.message);
+        }
       });
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(function (err) {
+          console.warn('Failed to persist bookmark cache:', err && err.message ? err.message : err);
+        });
+      }
     } else {
       // 无可用持久化存储时跳过
     }
@@ -126,13 +138,18 @@ function getAllFolders() {
       return Promise.resolve(cache.memory.folders);
     }
 
+    var invGen = cache.memory.invalidationGeneration;
+    var fetchGen = ++cache.memory.foldersFetchGeneration;
+
     // 检查持久化缓存
     return loadPersistentCache().then(function (persistentCache) {
       if (persistentCache && persistentCache.folders) {
-        // 更新内存缓存
-        cache.memory.folders = persistentCache.folders;
-        cache.memory.foldersLastFetch = now;
-        cache.memory.version = persistentCache.version || 0;
+        if (fetchGen === cache.memory.foldersFetchGeneration && invGen === cache.memory.invalidationGeneration) {
+          // 更新内存缓存
+          cache.memory.folders = persistentCache.folders;
+          cache.memory.foldersLastFetch = Date.now();
+          cache.memory.version = persistentCache.version || 0;
+        }
 
         // console.log('Returning cached folders from persistent storage');
         return Promise.resolve(persistentCache.folders);
@@ -161,17 +178,18 @@ function getAllFolders() {
           }
 
           if (response && response.folders) {
-            // 更新内存缓存
-            cache.memory.folders = response.folders;
-            cache.memory.foldersLastFetch = now;
-            cache.memory.version++;
+            // 仅最新代次且未被 clearCache 失效的响应才写入缓存，防止旧响应污染缓存
+            if (fetchGen === cache.memory.foldersFetchGeneration && invGen === cache.memory.invalidationGeneration) {
+              cache.memory.folders = response.folders;
+              cache.memory.foldersLastFetch = Date.now();
+              cache.memory.version++;
 
-            // 保存到持久化缓存
-            savePersistentCache({
-              folders: response.folders,
-              bookmarks: cache.memory.bookmarks,
-              version: cache.memory.version
-            });
+              savePersistentCache({
+                folders: response.folders,
+                bookmarks: cache.memory.bookmarks,
+                version: cache.memory.version
+              });
+            }
 
             // console.log('Fetched ' + response.folders.length + ' folders from background script');
             resolve(response.folders);
@@ -185,60 +203,58 @@ function getAllFolders() {
 }
 
 /**
- * 创建书签
+ * 创建书签（写操作不做自动重试，避免确定性错误额外等待约3秒或潜在重复创建）
  * @param {string} folderId - 父文件夹ID
  * @param {string} title - 书签标题
  * @param {string} url - 书签URL
  * @returns {Promise<Object>} 创建的书签对象
  */
 function createBookmark(folderId, title, url) {
-  return retryAsyncFunction(function () {
-    // 在内容脚本中，通过后台脚本创建书签
-    return new Promise(function (resolve, reject) {
-      // 检查是否在扩展环境中
-      if (!chrome || !chrome.runtime) {
-        reject(new Error('Chrome runtime not available'));
+  // 在内容脚本中，通过后台脚本创建书签
+  return new Promise(function (resolve, reject) {
+    // 检查是否在扩展环境中
+    if (!chrome || !chrome.runtime) {
+      reject(new Error('Chrome runtime not available'));
+      return;
+    }
+
+    // 向后台脚本发送消息创建书签
+    chrome.runtime.sendMessage({
+      action: "createBookmark",
+      folderId: folderId,
+      title: title,
+      url: url
+    }, function (response) {
+      if (chrome.runtime.lastError) {
+        reject(new Error('Failed to communicate with background script: ' + chrome.runtime.lastError.message));
         return;
       }
 
-      // 向后台脚本发送消息创建书签
-      chrome.runtime.sendMessage({
-        action: "createBookmark",
-        folderId: folderId,
-        title: title,
-        url: url
-      }, function (response) {
-        if (chrome.runtime.lastError) {
-          reject(new Error('Failed to communicate with background script: ' + chrome.runtime.lastError.message));
-          return;
-        }
+      if (response && response.error) {
+        reject(new Error(response.error));
+        return;
+      }
 
-        if (response && response.error) {
-          reject(new Error(response.error));
-          return;
-        }
+      if (response && response.bookmark) {
+        // 清除缓存（使用统一方法），以确保后续读取到最新数据
+        try {
+          if (typeof window !== 'undefined' && window.SMART_BOOKMARK_API && window.SMART_BOOKMARK_API.clearCache) {
+            window.SMART_BOOKMARK_API.clearCache();
+          } else {
+            // 直接操作内部缓存作为兜底
+            cache.memory.folders = null;
+            cache.memory.bookmarks = null;
+            cache.memory.foldersLastFetch = 0;
+            cache.memory.bookmarksLastFetch = 0;
+            cache.memory.version = (cache.memory.version || 0) + 1;
+          }
+        } catch (e) { }
 
-        if (response && response.bookmark) {
-          // 清除缓存（使用统一方法），以确保后续读取到最新数据
-          try {
-            if (typeof window !== 'undefined' && window.SMART_BOOKMARK_API && window.SMART_BOOKMARK_API.clearCache) {
-              window.SMART_BOOKMARK_API.clearCache();
-            } else {
-              // 直接操作内部缓存作为兜底
-              cache.memory.folders = null;
-              cache.memory.bookmarks = null;
-              cache.memory.foldersLastFetch = 0;
-              cache.memory.bookmarksLastFetch = 0;
-              cache.memory.version = (cache.memory.version || 0) + 1;
-            }
-          } catch (e) { }
-
-          // console.log('Bookmark created successfully via background script');
-          resolve(response.bookmark);
-        } else {
-          reject(new Error('Invalid response from background script'));
-        }
-      });
+        // console.log('Bookmark created successfully via background script');
+        resolve(response.bookmark);
+      } else {
+        reject(new Error('Invalid response from background script'));
+      }
     });
   });
 }
@@ -355,13 +371,18 @@ function getAllBookmarks() {
       return Promise.resolve(cache.memory.bookmarks);
     }
 
+    var invGen = cache.memory.invalidationGeneration;
+    var fetchGen = ++cache.memory.bookmarksFetchGeneration;
+
     // 检查持久化缓存
     return loadPersistentCache().then(function (persistentCache) {
       if (persistentCache && persistentCache.bookmarks) {
-        // 更新内存缓存
-        cache.memory.bookmarks = persistentCache.bookmarks;
-        cache.memory.bookmarksLastFetch = now;
-        cache.memory.version = persistentCache.version || 0;
+        if (fetchGen === cache.memory.bookmarksFetchGeneration && invGen === cache.memory.invalidationGeneration) {
+          // 更新内存缓存
+          cache.memory.bookmarks = persistentCache.bookmarks;
+          cache.memory.bookmarksLastFetch = Date.now();
+          cache.memory.version = persistentCache.version || 0;
+        }
 
         // console.log('Returning cached bookmarks from persistent storage');
         return Promise.resolve(persistentCache.bookmarks);
@@ -390,17 +411,18 @@ function getAllBookmarks() {
           }
 
           if (response && response.bookmarks) {
-            // 更新内存缓存
-            cache.memory.bookmarks = response.bookmarks;
-            cache.memory.bookmarksLastFetch = now;
-            cache.memory.version++;
+            // 仅最新代次且未被 clearCache 失效的响应才写入缓存，防止旧响应污染缓存
+            if (fetchGen === cache.memory.bookmarksFetchGeneration && invGen === cache.memory.invalidationGeneration) {
+              cache.memory.bookmarks = response.bookmarks;
+              cache.memory.bookmarksLastFetch = Date.now();
+              cache.memory.version++;
 
-            // 保存到持久化缓存
-            savePersistentCache({
-              folders: cache.memory.folders,
-              bookmarks: response.bookmarks,
-              version: cache.memory.version
-            });
+              savePersistentCache({
+                folders: cache.memory.folders,
+                bookmarks: response.bookmarks,
+                version: cache.memory.version
+              });
+            }
 
             // console.log('Fetched ' + response.bookmarks.length + ' bookmarks from background script');
             resolve(response.bookmarks);
@@ -456,6 +478,9 @@ function clearCache() {
   cache.memory.bookmarks = null;
   cache.memory.foldersLastFetch = 0;
   cache.memory.bookmarksLastFetch = 0;
+  cache.memory.foldersFetchGeneration++;
+  cache.memory.bookmarksFetchGeneration++;
+  cache.memory.invalidationGeneration++;
   cache.memory.version = 0;
 
   // 清除持久化缓存

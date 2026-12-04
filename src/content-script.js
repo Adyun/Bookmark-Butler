@@ -302,19 +302,16 @@ function handleMessage(request, sender, sendResponse) {
         if (window.SMART_BOOKMARK_API && window.SMART_BOOKMARK_API.clearCache) {
           window.SMART_BOOKMARK_API.clearCache();
         }
+        if (window.SMART_BOOKMARK_SORTING && window.SMART_BOOKMARK_SORTING.clearActivityCache) {
+          window.SMART_BOOKMARK_SORTING.clearActivityCache();
+        }
         if (memoryManager.modalManager && memoryManager.modalManager.isModalVisible && memoryManager.modalManager.isModalVisible()) {
-          // 根据当前模式增量刷新
+          // 根据当前模式刷新数据，由 loadBookmarks / loadFolders 在新数据就绪后自动保留当前搜索词过滤
           if (memoryManager.modalManager.uiManager && memoryManager.modalManager.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
             // 等目录索引与书签数据均更新后再刷新当前视图。
             memoryManager.modalManager.loadBookmarks({ refreshFolders: true });
           } else {
             memoryManager.modalManager.loadFolders();
-          }
-          // 若当前有查询词，重跑一次搜索
-          const input = window.getSmartBookmarkRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
-          if (input && typeof memoryManager.modalManager.handleSearch === 'function') {
-            const q = (input.value || '').trim();
-            if (q) memoryManager.modalManager.handleSearch(q);
           }
         }
       } catch (e) {

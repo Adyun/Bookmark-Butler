@@ -62,6 +62,9 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
   // 如果模态框不可见，不处理键盘事件
   if (!this.isModalVisible) return;
 
+  // 输入法组合输入期间不拦截按键，避免误触 Enter / Space / Backspace 等快捷键
+  if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
+
   // 子弹窗/浮层打开时，暂停主窗口快捷键，避免 Tab/Enter/Escape 穿透
   var mm = window.modalManager;
   if (mm && (mm.isTagEditorOpen ||
@@ -144,6 +147,7 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
       break;
 
     case 'Enter':
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       if (this.selectedIndex >= 0 && this.onConfirm) {
         this.onConfirm();
@@ -151,31 +155,45 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
       break;
 
     case 'ArrowUp':
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       this.navigateSelection(-1);
       break;
 
     case 'ArrowDown':
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       this.navigateSelection(1);
       break;
 
     case 'Home':
+      // 焦点在搜索框时保留输入框原生光标移动与 Shift+Home 选区能力
+      if (searchInput && activeElement === searchInput) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       e.preventDefault();
       this.navigateToFirst();
       break;
 
     case 'End':
+      // 焦点在搜索框时保留输入框原生光标移动与 Shift+End 选区能力
+      if (searchInput && activeElement === searchInput) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       e.preventDefault();
       this.navigateToLast();
       break;
 
     case 'PageUp':
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       this.navigateByPage(-1);
       break;
 
     case 'PageDown':
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       this.navigateByPage(1);
       break;
@@ -328,7 +346,9 @@ KeyboardManager.prototype.navigateByPage = function (direction) {
 /**
  * 更新选择状态
  */
-KeyboardManager.prototype.updateSelection = function () {
+KeyboardManager.prototype.updateSelection = function (options) {
+  var shouldScroll = !(options && options.scroll === false);
+
   // 如果有有效的选中项
   if (this.selectedIndex >= 0 && this.selectedIndex < this.currentItems.length) {
     var selectedItem = this.currentItems[this.selectedIndex];
@@ -339,7 +359,9 @@ KeyboardManager.prototype.updateSelection = function () {
       if (this.selectedIndex < this.virtualScroller.totalItems) {
         // 先设置选中索引，这样滚动后渲染时会自动添加 active 状态
         this.virtualScroller.setSelectedIndex(this.selectedIndex);
-        this.virtualScroller.scrollToIndex(this.selectedIndex);
+        if (shouldScroll) {
+          this.virtualScroller.scrollToIndex(this.selectedIndex);
+        }
       } else {
         console.warn('Selected index out of virtual scroller range:', this.selectedIndex, 'total:', this.virtualScroller.totalItems);
       }
@@ -445,21 +467,24 @@ KeyboardManager.prototype.getSelectedIndex = function () {
  * 设置选中索引
  * @param {number} index - 选中索引
  */
-KeyboardManager.prototype.setSelectedIndex = function (index) {
+KeyboardManager.prototype.setSelectedIndex = function (index, options) {
   if (typeof index !== 'number') {
     console.warn('Invalid index type:', typeof index, index);
     this.selectedIndex = -1;
+    this.updateSelection(options);
     return;
   }
 
   if (index >= 0 && index < this.currentItems.length) {
     this.selectedIndex = index;
-    this.updateSelection();
+    this.updateSelection(options);
   } else if (index === -1) {
     this.selectedIndex = -1;
+    this.updateSelection(options);
   } else {
     console.warn('Index out of range:', index, 'total items:', this.currentItems.length);
     this.selectedIndex = -1;
+    this.updateSelection(options);
   }
 };
 

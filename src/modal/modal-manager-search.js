@@ -85,24 +85,6 @@ ModalManager.prototype.handleSearch = function (query) {
     this.updateFolderList();
   }
 
-  // 延迟设置选中索引，确保虚拟滚动器完全渲染后再进行选择
-  setTimeout(function () {
-    if (searchGeneration !== self.searchGeneration) return;
-    if (self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
-      if (self.filteredBookmarks.length > 0) {
-        self.keyboardManager.setSelectedIndex(0);
-      } else {
-        self.keyboardManager.setSelectedIndex(-1);
-      }
-    } else {
-      if (self.filteredFolders.length > 0) {
-        self.keyboardManager.setSelectedIndex(0);
-      } else {
-        self.keyboardManager.setSelectedIndex(-1);
-      }
-    }
-  }, 100); // 确保虚拟滚动器完全准备好
-
   var endTime = performance.now();
   // console.log('Search took ' + (endTime - startTime) + ' milliseconds');
 };
@@ -234,6 +216,7 @@ ModalManager.prototype.openTagFilterPopover = function () {
     searchInput._tagPopoverHandlersBound = true;
     searchInput.addEventListener('keydown', function (e) {
       if (!self.isTagFilterPopoverOpen) return;
+      if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
       if (e.key === 'Escape') {
         e.preventDefault();
         self.closeTagFilterPopover({ focusToggle: true });

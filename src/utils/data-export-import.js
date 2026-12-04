@@ -6,6 +6,8 @@
 
     // 导出格式版本号 (v2 支持跨设备语义映射)
     var FORMAT_VERSION = 2;
+    var MAX_TAGS_PER_ITEM = 20;
+    var MAX_TAG_LENGTH = 24;
 
     // 需要导出/导入的 chrome.storage.local key 列表
     var EXPORT_KEYS = [
@@ -146,19 +148,26 @@
         });
     }
 
-    function mergeTagLists(left, right) {
+    function sanitizeTagList(tagList) {
+        if (!Array.isArray(tagList)) return [];
         var seen = {};
-        var merged = [];
-        var source = (left || []).concat(right || []);
-        for (var i = 0; i < source.length; i++) {
-            var tag = (source[i] || '').toString().trim();
+        var clean = [];
+        for (var i = 0; i < tagList.length; i++) {
+            if (typeof tagList[i] !== 'string') continue;
+            var tag = tagList[i].trim();
             if (!tag) continue;
+            if (tag.length > MAX_TAG_LENGTH) tag = tag.substring(0, MAX_TAG_LENGTH);
             var key = tag.toLowerCase();
             if (seen[key]) continue;
             seen[key] = true;
-            merged.push(tag);
+            clean.push(tag);
+            if (clean.length >= MAX_TAGS_PER_ITEM) break;
         }
-        return merged;
+        return clean;
+    }
+
+    function mergeTagLists(left, right) {
+        return sanitizeTagList((left || []).concat(right || []));
     }
 
     function mergeQueryRecords(left, right) {
@@ -579,7 +588,7 @@
     }
 
     /**
-     * 校验并清理标签表：确保每个条目的值是数组
+     * 校验并清理标签表：仅保留合法字符串标签数组，过滤非字符串/超长/重复项
      * @param {Object} table - { id: [...tags] }
      * @returns {Object} 清理后的表
      */
@@ -588,11 +597,77 @@
         var clean = {};
         var keys = Object.keys(table);
         for (var i = 0; i < keys.length; i++) {
-            var val = table[keys[i]];
+            var key = keys[i];
+            var val = table[key];
             if (Array.isArray(val)) {
-                clean[keys[i]] = val;
+                var normalized = sanitizeTagList(val);
+                if (normalized.length > 0) {
+                    clean[key] = normalized;
+                }
             }
-            // 非数组的条目直接丢弃
+            // 非数组或不含合法字符串标签的条目直接丢弃
+        }
+        return clean;
+    }
+
+    /**
+     * 校验并清理标签筛选统计表
+     * @param {Object} stats
+     * @returns {Object}
+     */
+    function sanitizeTagFilterStats(stats) {
+        if (!stats || typeof stats !== 'object') return {};
+        var clean = {};
+        var keys = Object.keys(stats);
+        for (var i = 0; i < keys.length; i++) {
+            var rawKey = keys[i];
+            var key = rawKey.trim().toLowerCase();
+            if (!key) continue;
+            var item = stats[rawKey];
+            if (!item || typeof item !== 'object') continue;
+            var label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : rawKey;
+            var hitCount = Number(item.hitCount);
+            var lastUsedAt = Number(item.lastUsedAt);
+            clean[key] = {
+                label: label.length > MAX_TAG_LENGTH ? label.substring(0, MAX_TAG_LENGTH) : label,
+                hitCount: Number.isFinite(hitCount) && hitCount > 0 ? hitCount : 0,
+                lastUsedAt: Number.isFinite(lastUsedAt) && lastUsedAt > 0 ? lastUsedAt : 0
+            };
+        }
+        return clean;
+    }
+
+    /**
+     * 校验并清理查询历史表：确保每条记录包含合法的 count 与 lastUsed 数值
+     * @param {Object} history
+     * @returns {Object}
+     */
+    function sanitizeQueryHistory(history) {
+        if (!history || typeof history !== 'object') return {};
+        var clean = {};
+        var queries = Object.keys(history);
+        for (var i = 0; i < queries.length; i++) {
+            var q = queries[i];
+            var entry = history[q];
+            if (!entry || typeof entry !== 'object') continue;
+            var cleanEntry = {};
+            var hasAny = false;
+            var bmIds = Object.keys(entry);
+            for (var j = 0; j < bmIds.length; j++) {
+                var bmId = bmIds[j];
+                var record = entry[bmId];
+                if (!record || typeof record !== 'object') continue;
+                var count = Number(record.count);
+                var lastUsed = Number(record.lastUsed);
+                if (!Number.isFinite(count) || count <= 0 || !Number.isFinite(lastUsed) || lastUsed < 0) {
+                    continue;
+                }
+                cleanEntry[bmId] = { count: count, lastUsed: lastUsed };
+                hasAny = true;
+            }
+            if (hasAny) {
+                clean[q] = cleanEntry;
+            }
         }
         return clean;
     }
@@ -694,7 +769,7 @@
 
                         // 标签筛选统计
                         if (data.tagFilterStats && typeof data.tagFilterStats === 'object') {
-                            writeData['smart_bookmark_tag_filter_stats_v1'] = data.tagFilterStats;
+                            writeData['smart_bookmark_tag_filter_stats_v1'] = sanitizeTagFilterStats(data.tagFilterStats);
                         } else {
                             writeData['smart_bookmark_tag_filter_stats_v1'] = {};
                         }
@@ -711,15 +786,53 @@
 
                         // 搜索历史
                         if (data.queryHistory && typeof data.queryHistory === 'object') {
-                            writeData['queryHistory'] = data.queryHistory;
+                            writeData['queryHistory'] = sanitizeQueryHistory(data.queryHistory);
                         } else {
                             writeData['queryHistory'] = {};
                         }
 
-                        // 覆盖写入（所有 key 都被赋值，确保旧数据不残留）
-                        chrome.storage.local.set(writeData, function () {
-                            if (chrome.runtime.lastError) {
-                                resolve({ success: false, message: 'Storage write error: ' + chrome.runtime.lastError.message });
+                        // 覆盖写入：优先走后台共享写入队列，与 recordQueryClick 严格串行；无后台通信时降级直写
+                        var persistImportData = function (payload) {
+                            return new Promise(function (resolvePersist) {
+                                var directWrite = function () {
+                                    chrome.storage.local.set(payload, function () {
+                                        if (chrome.runtime && chrome.runtime.lastError) {
+                                            resolvePersist({ success: false, error: chrome.runtime.lastError.message });
+                                            return;
+                                        }
+                                        resolvePersist({ success: true });
+                                    });
+                                };
+
+                                if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+                                    try {
+                                        chrome.runtime.sendMessage({
+                                            action: 'importStorageData',
+                                            writeData: payload
+                                        }, function (resp) {
+                                            if (chrome.runtime.lastError || !resp || typeof resp.success !== 'boolean') {
+                                                directWrite();
+                                                return;
+                                            }
+                                            resolvePersist(resp);
+                                        });
+                                        return;
+                                    } catch (sendErr) {
+                                        directWrite();
+                                        return;
+                                    }
+                                }
+
+                                directWrite();
+                            });
+                        };
+
+                        persistImportData(writeData).then(function (persistResult) {
+                            if (!persistResult || !persistResult.success) {
+                                resolve({
+                                    success: false,
+                                    message: 'Storage write error: ' + (persistResult && persistResult.error ? persistResult.error : 'Unknown error')
+                                });
                                 return;
                             }
 
@@ -810,7 +923,7 @@
                         // 只有 change 事件从未触发过才认为是"取消"
                         if (!changeTriggered && !resolved) {
                             cleanupInput();
-                            safeResolve({ success: false, message: 'Cancelled' });
+                            safeResolve({ success: false, cancelled: true, message: 'Cancelled' });
                         }
                     }, 500);
                     window.removeEventListener('focus', onWindowFocus);

@@ -40,6 +40,7 @@ function ModalManager() {
   this.lastSearchQuery = '';        // 上次搜索词
   this.folderNavGeneration = 0;     // 进入/返回文件夹的异步代次
   this.dataLoadGeneration = 0;      // loadBookmarks / loadFolders 的异步代次
+  this.isFolderListLoading = false; // 文件夹列表是否处于加载中（区分加载中与滚出虚拟视口）
   this._pruneBookmarkIds = [];      // 未过滤特殊协议的书签 id，供孤儿标签清理
 
   // 标签筛选器状态
@@ -187,11 +188,11 @@ ModalManager.prototype.initializeComponents = function () {
           var searchInput = self.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
           var hasQuery = !!(searchInput && searchInput.value.trim());
           if (!hasQuery) {
-            // 空查询：需要重新排序
+            // 空查询：需要重新排序，保持当前滚动与选中位置
             if (self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
-              self.updateBookmarkList();
+              self.updateBookmarkList({ preserveSelection: true });
             } else {
-              self.updateFolderList();
+              self.updateFolderList({ preserveSelection: true });
             }
           } else {
             // 搜索中：只需刷新当前可见列表
@@ -470,7 +471,7 @@ ModalManager.prototype.bindEvents = function () {
               } else {
                 self.loadFolders();
               }
-            } else {
+            } else if (!result.cancelled) {
               window.SMART_BOOKMARK_HELPERS.showToast('❌ ' + (self.languageManager.currentLanguage === 'zh' ? '导入失败' : 'Import failed') + ': ' + result.message);
             }
           });
@@ -737,6 +738,7 @@ ModalManager.prototype.hide = function () {
   this.cancelPendingSearch();
   this.folderNavGeneration++;
   this.dataLoadGeneration++;
+  this.isFolderListLoading = false;
   this.uiManager.hideModal();
   this.keyboardManager.setModalVisible(false);
   this.currentPageInfo = null;

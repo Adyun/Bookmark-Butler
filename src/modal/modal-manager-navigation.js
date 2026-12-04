@@ -230,7 +230,7 @@ ModalManager.prototype.selectBookmark = function (bookmarkItem) {
     }
 
     if (!this.isSpecialUrl(url)) {
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
     } else {
       window.SMART_BOOKMARK_HELPERS.showToast(this.languageManager.t('specialUrlWarning'), true);
     }
@@ -786,6 +786,14 @@ ModalManager.prototype.executeDeleteBookmark = function (bookmark) {
         self.buildBookmarkParentMap();
       }
 
+      // 失效旧搜索索引并在空闲时重建，防止搜索仍命中已删除项
+      if (self.searchEngine && typeof self.searchEngine.clearIndexes === 'function') {
+        self.searchEngine.clearIndexes();
+      }
+      if (typeof self.scheduleBuildIndexes === 'function') {
+        self.scheduleBuildIndexes();
+      }
+
       // 非文件夹视图下，重新按当前查询构建结果，保证排序/筛选一致
       if (!self.isInFolderView) {
         self.handleSearch(self.lastSearchQuery || '');
@@ -1072,17 +1080,13 @@ ModalManager.prototype.jumpToExistingBookmark = function (bookmark) {
   var folderTitle = parentFolder ? parentFolder.title : '';
 
   this.enterFolder(bookmark.parentId, folderTitle).then(function () {
-    // updateBookmarkList 内有 setTimeout(50ms) 自动选中第一项，
-    // 需要在其之后再设置目标索引
-    setTimeout(function () {
-      var items = self.filteredBookmarks;
-      for (var i = 0; i < items.length; i++) {
-        if (items[i].id === bookmark.id) {
-          self.keyboardManager.setSelectedIndex(i);
-          break;
-        }
+    var items = self.filteredBookmarks || [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].id === bookmark.id) {
+        self.keyboardManager.setSelectedIndex(i);
+        break;
       }
-    }, 100);
+    }
   }).catch(function (error) {
     console.error('Failed to jump to existing bookmark:', error);
   });
@@ -1120,7 +1124,7 @@ ModalManager.prototype.handleConfirm = function () {
       }
 
       if (!this.isSpecialUrl(selectedItem.url)) {
-        window.open(selectedItem.url, '_blank');
+        window.open(selectedItem.url, '_blank', 'noopener,noreferrer');
       } else {
         window.SMART_BOOKMARK_HELPERS.showToast(this.languageManager.t('specialUrlWarning'), true);
       }
@@ -1128,17 +1132,23 @@ ModalManager.prototype.handleConfirm = function () {
     }
   } else {
     // 文件夹选择模式：添加书签到选中的文件夹
-    if (this.isDuplicateCheckInProgress || this.isDuplicateDialogOpen) {
+    if (this.isDuplicateCheckInProgress || this.isDuplicateDialogOpen || this.isFolderListLoading) {
       return;
     }
 
-    var selectedFolder = this.getRoot().querySelector('.smart-bookmark-folder-item.active');
-    if (!selectedFolder || !this.currentPageInfo) {
+    var selectedFolderItem = this.keyboardManager && typeof this.keyboardManager.getSelectedItem === 'function'
+      ? this.keyboardManager.getSelectedItem()
+      : null;
+    var folderId = selectedFolderItem && selectedFolderItem.id ? selectedFolderItem.id : null;
+    if (!folderId) {
+      var selectedFolder = this.getRoot().querySelector('.smart-bookmark-folder-item.active');
+      folderId = selectedFolder ? selectedFolder.getAttribute('data-folder-id') : null;
+    }
+    if (!folderId || !this.currentPageInfo) {
       return;
     }
 
     this.isDuplicateCheckInProgress = true;
-    var folderId = selectedFolder.getAttribute('data-folder-id');
     var self = this;
     var pageTitle = this.currentPageInfo.title;
     var pageUrl = this.currentPageInfo.url;
@@ -1631,6 +1641,7 @@ ModalManager.prototype.showTagEditor = function (item, type, options) {
 
   // 回车添加新标签
   input.addEventListener('keydown', function (e) {
+    if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) {
@@ -1727,7 +1738,7 @@ ModalManager.prototype.showTagEditor = function (item, type, options) {
       e.stopImmediatePropagation();
     }
   };
-  document.addEventListener('keydown', editorKeydownHandler, false);
+  overlay.addEventListener('keydown', editorKeydownHandler, false);
 
   // 关闭编辑器
   var disposed = false;
@@ -1736,7 +1747,7 @@ ModalManager.prototype.showTagEditor = function (item, type, options) {
     disposed = true;
     self.isTagEditorOpen = false;
     self.tagEditorCleanup = null;
-    document.removeEventListener('keydown', editorKeydownHandler, false);
+    overlay.removeEventListener('keydown', editorKeydownHandler, false);
 
     if (skipAnimation) {
       if (overlay.parentNode) overlay.remove();
@@ -1829,7 +1840,10 @@ ModalManager.prototype.showTagEditor = function (item, type, options) {
         self.refreshFilterBarState();
       }
 
-      // 刷新搜索引擎索引
+      // 失效旧索引并在空闲时重建，避免随后的 handleSearch 命中旧标签索引
+      if (self.searchEngine && typeof self.searchEngine.clearIndexes === 'function') {
+        self.searchEngine.clearIndexes();
+      }
       self.scheduleBuildIndexes();
 
       // 按视图分流刷新

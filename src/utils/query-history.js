@@ -7,23 +7,105 @@
     var STORAGE_KEY = 'queryHistory';
     var MAX_DAYS_TO_KEEP = 90;  // 保留90天内的记录
     var MAX_BOOKMARKS_PER_QUERY = 20;  // 每个搜索词最多关联20个书签
+    var MAX_QUERIES = 500;  // 最多保留500个搜索词，避免存储无限增长
+    var LOCAL_OP_TTL_MS = 10000;
+    var MAX_RECONCILE_RETRIES = 3;
     var inMemoryHistory = null;
+    var latestStorageSnapshot = null;
+    var recentLocalOps = [];
+    var writeChain = Promise.resolve();
+
+    function clonePlainHistory(raw) {
+        var out = {};
+        if (!raw || typeof raw !== 'object') return out;
+        var queries = Object.keys(raw);
+        for (var i = 0; i < queries.length; i++) {
+            var q = queries[i];
+            var entry = raw[q];
+            if (!entry || typeof entry !== 'object') continue;
+            var clonedEntry = {};
+            var ids = Object.keys(entry);
+            for (var j = 0; j < ids.length; j++) {
+                var id = ids[j];
+                var rec = entry[id];
+                if (!rec || typeof rec !== 'object') continue;
+                clonedEntry[id] = {
+                    count: Number(rec.count) || 0,
+                    lastUsed: Number(rec.lastUsed) || 0
+                };
+            }
+            out[q] = clonedEntry;
+        }
+        return out;
+    }
+
+    function mergeHistories(base, incoming) {
+        var merged = clonePlainHistory(base);
+        if (!incoming || typeof incoming !== 'object') return merged;
+        var queries = Object.keys(incoming);
+        for (var i = 0; i < queries.length; i++) {
+            var q = queries[i];
+            var entry = incoming[q];
+            if (!entry || typeof entry !== 'object') continue;
+            if (!merged[q]) merged[q] = {};
+            var ids = Object.keys(entry);
+            for (var j = 0; j < ids.length; j++) {
+                var id = ids[j];
+                var rec = entry[id];
+                if (!rec || typeof rec !== 'object') continue;
+                var inCount = Number(rec.count) || 0;
+                var inLastUsed = Number(rec.lastUsed) || 0;
+                if (!merged[q][id]) {
+                    merged[q][id] = { count: inCount, lastUsed: inLastUsed };
+                } else {
+                    merged[q][id] = {
+                        count: Math.max(merged[q][id].count, inCount),
+                        lastUsed: Math.max(merged[q][id].lastUsed, inLastUsed)
+                    };
+                }
+            }
+        }
+        return merged;
+    }
+
+    function pruneExpiredLocalOps() {
+        var now = Date.now();
+        var kept = [];
+        for (var i = 0; i < recentLocalOps.length; i++) {
+            if (now - recentLocalOps[i].createdAt <= LOCAL_OP_TTL_MS) {
+                kept.push(recentLocalOps[i]);
+            }
+        }
+        recentLocalOps = kept;
+    }
+
+    function readHistoryFromStorage() {
+        return new Promise(function (resolve) {
+            if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+                resolve(inMemoryHistory ? clonePlainHistory(inMemoryHistory) : {});
+                return;
+            }
+            chrome.storage.local.get([STORAGE_KEY], function (result) {
+                if (chrome.runtime && chrome.runtime.lastError) {
+                    resolve(inMemoryHistory ? clonePlainHistory(inMemoryHistory) : {});
+                    return;
+                }
+                resolve(clonePlainHistory(result && result[STORAGE_KEY]));
+            });
+        });
+    }
 
     /**
      * 加载历史数据
      * @returns {Promise} 返回历史数据对象
      */
     function loadHistory() {
-        return new Promise(function (resolve) {
-            if (inMemoryHistory !== null) {
-                resolve(inMemoryHistory);
-                return;
-            }
-
-            chrome.storage.local.get([STORAGE_KEY], function (result) {
-                inMemoryHistory = result[STORAGE_KEY] || {};
-                resolve(inMemoryHistory);
-            });
+        if (inMemoryHistory !== null) {
+            return Promise.resolve(inMemoryHistory);
+        }
+        return readHistoryFromStorage().then(function (loaded) {
+            inMemoryHistory = latestStorageSnapshot ? mergeHistories(loaded, latestStorageSnapshot) : loaded;
+            return inMemoryHistory;
         });
     }
 
@@ -31,10 +113,17 @@
      * 保存历史数据
      * @returns {Promise}
      */
-    function saveHistory() {
+    function saveHistory(historyToSave) {
+        var payload = historyToSave || inMemoryHistory || {};
+        inMemoryHistory = payload;
+        latestStorageSnapshot = clonePlainHistory(payload);
         return new Promise(function (resolve) {
+            if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+                resolve();
+                return;
+            }
             var data = {};
-            data[STORAGE_KEY] = inMemoryHistory;
+            data[STORAGE_KEY] = payload;
             chrome.storage.local.set(data, function () {
                 resolve();
             });
@@ -52,7 +141,104 @@
     }
 
     /**
+     * 限制总查询词数量，按最近使用时间淘汰最旧词条
+     */
+    function pruneExcessQueries(historyObj) {
+        var queries = Object.keys(historyObj);
+        if (queries.length <= MAX_QUERIES) return;
+
+        var scored = [];
+        for (var i = 0; i < queries.length; i++) {
+            var q = queries[i];
+            var entry = historyObj[q];
+            var maxLastUsed = 0;
+            if (entry && typeof entry === 'object') {
+                var ids = Object.keys(entry);
+                for (var j = 0; j < ids.length; j++) {
+                    var t = Number(entry[ids[j]] && entry[ids[j]].lastUsed) || 0;
+                    if (t > maxLastUsed) maxLastUsed = t;
+                }
+            }
+            scored.push({ query: q, lastUsed: maxLastUsed });
+        }
+
+        scored.sort(function (a, b) {
+            return b.lastUsed - a.lastUsed;
+        });
+
+        for (var k = MAX_QUERIES; k < scored.length; k++) {
+            delete historyObj[scored[k].query];
+        }
+    }
+
+    function recordClickViaBackground(normalizedQuery, bookmarkId) {
+        return new Promise(function (resolve) {
+            if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+                resolve(false);
+                return;
+            }
+            try {
+                chrome.runtime.sendMessage({
+                    action: 'recordQueryClick',
+                    query: normalizedQuery,
+                    bookmarkId: bookmarkId
+                }, function (response) {
+                    if (chrome.runtime.lastError || !response || !response.success) {
+                        resolve(false);
+                        return;
+                    }
+                    if (response.history && typeof response.history === 'object') {
+                        inMemoryHistory = clonePlainHistory(response.history);
+                        latestStorageSnapshot = clonePlainHistory(response.history);
+                    }
+                    resolve(true);
+                });
+            } catch (e) {
+                resolve(false);
+            }
+        });
+    }
+
+    function reconcileClobberedOps(clobberedOps) {
+        if (!clobberedOps || clobberedOps.length === 0) return;
+
+        var task = writeChain.then(function () {
+            return readHistoryFromStorage().then(function (currentStorage) {
+                var merged = latestStorageSnapshot
+                    ? mergeHistories(currentStorage, latestStorageSnapshot)
+                    : currentStorage;
+                var changed = false;
+
+                for (var i = 0; i < clobberedOps.length; i++) {
+                    var op = clobberedOps[i];
+                    if (!merged[op.query]) merged[op.query] = {};
+                    var existing = merged[op.query][op.bookmarkId];
+                    if (!existing || existing.lastUsed < op.lastUsed) {
+                        merged[op.query][op.bookmarkId] = {
+                            count: existing ? Math.max(existing.count + 1, op.expectedCount) : op.expectedCount,
+                            lastUsed: existing ? Math.max(existing.lastUsed, op.lastUsed) : op.lastUsed
+                        };
+                        changed = true;
+                    }
+                }
+
+                if (!changed) return;
+
+                inMemoryHistory = merged;
+                for (var j = 0; j < clobberedOps.length; j++) {
+                    cleanupQueryEntry(clobberedOps[j].query);
+                }
+                pruneExcessQueries(inMemoryHistory);
+                return saveHistory(inMemoryHistory);
+            });
+        });
+
+        writeChain = task.catch(function () { });
+    }
+
+    /**
      * 记录搜索词与书签的关联
+     * 优先走后台 Service Worker 单队列串行写入；降级直写 chrome.storage.local 时结合 onChanged 合并与冲突补偿
      * @param {string} query - 搜索词
      * @param {string} bookmarkId - 书签ID
      * @returns {Promise}
@@ -63,30 +249,58 @@
             return Promise.resolve();
         }
 
-        return loadHistory().then(function () {
-            // 确保搜索词条目存在
-            if (!inMemoryHistory[normalizedQuery]) {
-                inMemoryHistory[normalizedQuery] = {};
+        return recordClickViaBackground(normalizedQuery, bookmarkId).then(function (handledByBackground) {
+            if (handledByBackground) {
+                return;
             }
 
-            var queryEntry = inMemoryHistory[normalizedQuery];
-            var now = Date.now();
+            var task = writeChain.then(function () {
+                return readHistoryFromStorage().then(function (storageHistory) {
+                    // 若在 get 期间收到其他标签页的 onChanged 更新，先合并避免覆盖
+                    var latestHistory = latestStorageSnapshot
+                        ? mergeHistories(storageHistory, latestStorageSnapshot)
+                        : storageHistory;
 
-            // 更新或创建书签记录
-            if (queryEntry[bookmarkId]) {
-                queryEntry[bookmarkId].count += 1;
-                queryEntry[bookmarkId].lastUsed = now;
-            } else {
-                queryEntry[bookmarkId] = {
-                    count: 1,
-                    lastUsed: now
-                };
-            }
+                    if (!latestHistory[normalizedQuery]) {
+                        latestHistory[normalizedQuery] = {};
+                    }
 
-            // 清理过期记录和限制数量
-            cleanupQueryEntry(normalizedQuery);
+                    var queryEntry = latestHistory[normalizedQuery];
+                    var prevLastUsed = queryEntry[bookmarkId] ? (Number(queryEntry[bookmarkId].lastUsed) || 0) : 0;
+                    var now = Math.max(Date.now(), prevLastUsed + 1);
 
-            return saveHistory();
+                    // 更新或创建书签记录
+                    if (queryEntry[bookmarkId]) {
+                        queryEntry[bookmarkId].count += 1;
+                        queryEntry[bookmarkId].lastUsed = now;
+                    } else {
+                        queryEntry[bookmarkId] = {
+                            count: 1,
+                            lastUsed: now
+                        };
+                    }
+
+                    pruneExpiredLocalOps();
+                    recentLocalOps.push({
+                        query: normalizedQuery,
+                        bookmarkId: bookmarkId,
+                        lastUsed: now,
+                        expectedCount: queryEntry[bookmarkId].count,
+                        retries: 0,
+                        createdAt: Date.now()
+                    });
+
+                    // 清理过期记录并限制单查询及总查询数
+                    inMemoryHistory = latestHistory;
+                    cleanupQueryEntry(normalizedQuery);
+                    pruneExcessQueries(inMemoryHistory);
+
+                    return saveHistory(inMemoryHistory);
+                });
+            });
+
+            writeChain = task.catch(function () { });
+            return task;
         });
     }
 
@@ -210,8 +424,10 @@
      * @returns {Promise}
      */
     function clearHistory() {
+        recentLocalOps = [];
+        latestStorageSnapshot = {};
         inMemoryHistory = {};
-        return saveHistory();
+        return saveHistory({});
     }
 
     /**
@@ -242,9 +458,41 @@
      * @returns {Promise} 返回历史数据对象
      */
     function reloadHistory() {
+        recentLocalOps = [];
+        latestStorageSnapshot = null;
         inMemoryHistory = null;
         return loadHistory();
     }
+
+    // 监听 chrome.storage.onChanged，跨标签页实时同步并自动补偿并发写覆盖
+    try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+            chrome.storage.onChanged.addListener(function (changes, areaName) {
+                try {
+                    if (areaName !== 'local') return;
+                    if (!changes || !changes[STORAGE_KEY]) return;
+                    var nextHistory = clonePlainHistory(changes[STORAGE_KEY].newValue);
+                    latestStorageSnapshot = nextHistory;
+                    inMemoryHistory = nextHistory;
+
+                    pruneExpiredLocalOps();
+                    var clobbered = [];
+                    for (var i = 0; i < recentLocalOps.length; i++) {
+                        var op = recentLocalOps[i];
+                        if (op.retries >= MAX_RECONCILE_RETRIES) continue;
+                        var cur = nextHistory[op.query] && nextHistory[op.query][op.bookmarkId];
+                        if (!cur || cur.lastUsed < op.lastUsed) {
+                            op.retries += 1;
+                            clobbered.push(op);
+                        }
+                    }
+                    if (clobbered.length > 0) {
+                        reconcileClobberedOps(clobbered);
+                    }
+                } catch (e) { }
+            });
+        }
+    } catch (e) { }
 
     // 导出到全局
     window.SMART_BOOKMARK_QUERY_HISTORY = {

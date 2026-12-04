@@ -1,26 +1,46 @@
 // Modal Manager Data - Smart Bookmark Extension
 
+ModalManager.prototype.isCurrentDataLoad = function (loadGeneration) {
+  return loadGeneration === this.dataLoadGeneration;
+};
+
+ModalManager.prototype.setConfirmButtonDisabled = function (disabled) {
+  var root = typeof this.getRoot === 'function' ? this.getRoot() : null;
+  var confirmBtn = root && typeof root.getElementById === 'function'
+    ? root.getElementById('smart-bookmark-confirm')
+    : null;
+  if (confirmBtn) {
+    confirmBtn.disabled = !!disabled;
+  }
+};
+
 ModalManager.prototype.loadFolders = function () {
   var self = this;
   var startTime = performance.now();
   var loadGeneration = ++this.dataLoadGeneration;
 
+  // 进入加载状态：标记加载中、清空旧选中并禁用确认按钮，避免向旧目录误提交
+  this.isFolderListLoading = true;
+  this.clearKeyboardSelection();
+  this.setConfirmButtonDisabled(true);
+
   // 显示加载状态
   this.uiManager.showLoadingState('folders');
 
-  window.SMART_BOOKMARK_API.getAllFolders()
+  return window.SMART_BOOKMARK_API.getAllFolders()
     .then(function (folders) {
+      if (!self.isCurrentDataLoad(loadGeneration)) return;
       if (!folders || !Array.isArray(folders)) {
         throw new Error('Invalid folders data received');
       }
 
-      self.allFolders = folders;
+      var loadedFolders = folders.slice();
 
       // 附着标签数据（确保标签已加载）
-      var attachFolderTags = function () {
+      var attachFolderTags = function (targetFolders) {
         if (window.SMART_BOOKMARK_TAGS) {
-          for (var ti = 0; ti < self.allFolders.length; ti++) {
-            self.allFolders[ti].tags = window.SMART_BOOKMARK_TAGS.getTagsForItem('folders', self.allFolders[ti].id);
+          for (var ti = 0; ti < targetFolders.length; ti++) {
+            targetFolders[ti].tags = window.SMART_BOOKMARK_TAGS.getTagsForItem('folders', targetFolders[ti].id);
           }
         }
       };
@@ -31,7 +51,9 @@ ModalManager.prototype.loadFolders = function () {
       }
 
       return Promise.resolve(ensureTagsLoaded).then(function () {
-        attachFolderTags();
+        if (!self.isCurrentDataLoad(loadGeneration)) return;
+        attachFolderTags(loadedFolders);
+        self.allFolders = loadedFolders;
         self._folderDataReadyForTagPrune = true;
         if (self.uiManager && typeof self.uiManager.updateTagFilterTabs === 'function') {
           var folderModeTags = (typeof self.getAvailableFilterTags === 'function')
@@ -44,28 +66,44 @@ ModalManager.prototype.loadFolders = function () {
         }
         return self.maybePruneOrphanTags();
       }).then(function () {
-        if (folders.length === 0) {
+        if (!self.isCurrentDataLoad(loadGeneration)) return;
+        if (loadedFolders.length === 0) {
+          self.isFolderListLoading = false;
           if (self.shouldApplyFolderLoadUi(loadGeneration)) {
             self.clearKeyboardSelection();
+            self.setConfirmButtonDisabled(true);
             self.uiManager.showEmptyState('folders');
           }
           return;
         }
 
-        return self.prepareFoldersForDisplay(self.allFolders);
+        return self.prepareFoldersForDisplay(loadedFolders, loadGeneration);
       });
     })
     .then(function (sortedFolders) {
-      if (!sortedFolders) return;
+      if (!sortedFolders || !self.isCurrentDataLoad(loadGeneration)) return;
+
+      self.isFolderListLoading = false;
 
       // 将默认排序结果作为文件夹主数据源，统一后续空查询展示顺序
       self.allFolders = sortedFolders.slice();
       self.filteredFolders = self.getDefaultFolderResults();
 
-      // 索引后台空闲时构建（不阻塞首屏）
+      // 先失效旧索引再在空闲时重建，防止重建完成前的搜索命中旧数据
+      if (self.searchEngine && typeof self.searchEngine.clearIndexes === 'function') {
+        self.searchEngine.clearIndexes();
+      }
       self.scheduleBuildIndexes();
 
       if (!self.shouldApplyFolderLoadUi(loadGeneration)) return;
+
+      // 若当前搜索框有查询词，按最新数据重跑搜索，避免覆盖用户搜索结果
+      var folderSearchInput = self.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
+      var activeFolderQuery = folderSearchInput ? (folderSearchInput.value || '').trim() : '';
+      if (activeFolderQuery && typeof self.handleSearch === 'function') {
+        self.handleSearch(activeFolderQuery);
+        return;
+      }
 
       // 更新键盘管理器的当前项目
       self.keyboardManager.setCurrentItems(self.filteredFolders);
@@ -85,7 +123,12 @@ ModalManager.prototype.loadFolders = function () {
     })
     .catch(function (error) {
       console.error('Failed to load folders:', error);
+      if (self.isCurrentDataLoad(loadGeneration)) {
+        self.isFolderListLoading = false;
+      }
       if (self.shouldApplyFolderLoadUi(loadGeneration)) {
+        self.clearKeyboardSelection();
+        self.setConfirmButtonDisabled(true);
         self.handleLoadError('folders', error);
       }
     });
@@ -105,6 +148,7 @@ ModalManager.prototype.loadBookmarks = function (options) {
 
   // 文件夹刷新保留现有列表，数据就绪后再原位更新。
   if (!this.isInFolderView) {
+    this.clearKeyboardSelection();
     this.uiManager.showLoadingState('bookmarks');
   }
 
@@ -114,10 +158,11 @@ ModalManager.prototype.loadBookmarks = function (options) {
     (!this.foldersPrefetched && (!this.allFolders || this.allFolders.length === 0))) {
     foldersPromise = window.SMART_BOOKMARK_API.getAllFolders()
       .then(function (folders) {
+        if (!self.isCurrentDataLoad(loadGeneration)) return;
         if (folders && Array.isArray(folders)) {
           self._folderDataReadyForTagPrune = true;
           self.foldersPrefetched = true;
-          return self.prepareFoldersForDisplay(folders);
+          return self.prepareFoldersForDisplay(folders, loadGeneration);
         }
       })
       .catch(function () { /* 忽略预取失败，不影响书签加载 */ });
@@ -127,9 +172,11 @@ ModalManager.prototype.loadBookmarks = function (options) {
 
   return Promise.resolve(foldersPromise)
     .then(function () {
+      if (!self.isCurrentDataLoad(loadGeneration)) return;
       return window.SMART_BOOKMARK_API.getAllBookmarks();
     })
     .then(function (bookmarks) {
+      if (!self.isCurrentDataLoad(loadGeneration)) return;
       if (!bookmarks || !Array.isArray(bookmarks)) {
         throw new Error('Invalid bookmarks data received');
       }
@@ -176,6 +223,7 @@ ModalManager.prototype.loadBookmarks = function (options) {
       }
 
       return Promise.resolve(ensureTagsLoaded).then(function () {
+        if (!self.isCurrentDataLoad(loadGeneration)) return;
         attachBookmarkTags();
         attachFolderTags();
         self._bookmarkDataReadyForTagPrune = true;
@@ -190,7 +238,11 @@ ModalManager.prototype.loadBookmarks = function (options) {
         }
         return self.maybePruneOrphanTags();
       }).then(function () {
+        if (!self.isCurrentDataLoad(loadGeneration)) return;
         self.clearBreadcrumbCache();
+        if (self.searchEngine && typeof self.searchEngine.clearIndexes === 'function') {
+          self.searchEngine.clearIndexes();
+        }
         self.scheduleBuildIndexes();
 
         // 刷新期间可能已进入其他文件夹、返回搜索或切换模式。
@@ -207,6 +259,14 @@ ModalManager.prototype.loadBookmarks = function (options) {
           self.filteredBookmarks = [];
           self.clearKeyboardSelection();
           self.uiManager.showEmptyState('bookmarks');
+          return;
+        }
+
+        // 若当前搜索框有查询词，按最新数据重跑搜索，避免用全量结果覆盖搜索视图
+        var bookmarkSearchInput = self.getRoot().getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID);
+        var activeBookmarkQuery = bookmarkSearchInput ? (bookmarkSearchInput.value || '').trim() : '';
+        if (activeBookmarkQuery && typeof self.handleSearch === 'function') {
+          self.handleSearch(activeBookmarkQuery);
           return;
         }
 
@@ -396,11 +456,15 @@ ModalManager.prototype.buildFolderIdMap = function () {
  * @param {Array} folders
  * @returns {Promise<Array>}
  */
-ModalManager.prototype.prepareFoldersForDisplay = function (folders) {
+ModalManager.prototype.prepareFoldersForDisplay = function (folders, expectedLoadGeneration) {
   var self = this;
   var folderList = Array.isArray(folders) ? folders.slice() : [];
+  var isStale = function () {
+    return typeof expectedLoadGeneration === 'number' && !self.isCurrentDataLoad(expectedLoadGeneration);
+  };
 
   if (folderList.length === 0) {
+    if (isStale()) return Promise.resolve(null);
     self.allFolders = [];
     self.buildFolderIdMap();
     self.clearBreadcrumbCache();
@@ -409,15 +473,18 @@ ModalManager.prototype.prepareFoldersForDisplay = function (folders) {
 
   return window.SMART_BOOKMARK_SORTING.updateFolderActivity(folderList)
     .then(function (foldersWithActivity) {
+      if (isStale()) return null;
       return window.SMART_BOOKMARK_SORTING.sortByActivity(foldersWithActivity);
     })
     .then(function (sortedFolders) {
+      if (!sortedFolders || isStale()) return null;
       self.allFolders = sortedFolders.slice();
       self.buildFolderIdMap();
       self.clearBreadcrumbCache();
       return self.allFolders;
     })
     .catch(function (error) {
+      if (isStale()) return null;
       console.warn('Failed to prepare sorted folders, falling back to original order:', error);
       self.allFolders = folderList.slice();
       self.buildFolderIdMap();

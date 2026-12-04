@@ -134,3 +134,54 @@ test('a uniquely titled bookmark can still match after moving folders', async ()
     assert.equal((await f.importBackup(backup)).success, true);
     assert.deepEqual(f.stored, metadata(['20']));
 });
+
+test('v1 backup sanitizes non-string tags and malformed queryHistory/tagFilterStats', async () => {
+    const f = fixture([bar], [bookmark('10', 'Alpha')]);
+    const v1Backup = JSON.stringify({
+        version: 1,
+        data: {
+            tags: {
+                bookmarks: {
+                    '10': [42, null, { bad: true }, '  Work  ', 'work', ''],
+                    '11': [42]
+                },
+                folders: {
+                    '1': [123, 'Dev']
+                }
+            },
+            tagFilterStats: {
+                Work: { label: 'Work', hitCount: 3, lastUsedAt: 1000 },
+                broken: 'not-an-object'
+            },
+            pins: {
+                bookmarks: { '10': 500, '11': 'bad' },
+                folders: {}
+            },
+            queryHistory: {
+                valid: {
+                    '10': { count: 2, lastUsed: 1000 },
+                    '11': { count: -1, lastUsed: 1000 },
+                    '12': { count: 'bad', lastUsed: 1000 }
+                },
+                invalid: 'oops'
+            }
+        }
+    });
+
+    const result = await f.importBackup(v1Backup);
+    assert.equal(result.success, true, result.message);
+    assert.deepEqual(f.stored.smart_bookmark_tags_v1, {
+        bookmarks: { '10': ['Work'] },
+        folders: { '1': ['Dev'] }
+    });
+    assert.deepEqual(f.stored.smart_bookmark_tag_filter_stats_v1, {
+        work: { label: 'Work', hitCount: 3, lastUsedAt: 1000 }
+    });
+    assert.deepEqual(f.stored.smart_bookmark_pins_v1, {
+        bookmarks: { '10': 500 },
+        folders: {}
+    });
+    assert.deepEqual(f.stored.queryHistory, {
+        valid: { '10': { count: 2, lastUsed: 1000 } }
+    });
+});

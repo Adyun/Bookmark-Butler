@@ -15,7 +15,22 @@ function UIManager() {
   this.hostElement = null;
   this.shadowRoot = null;
   this.stylesLoaded = false;
+  this._hostKeyGuardBound = false;
 }
+
+UIManager.prototype.bindHostKeyboardGuard = function () {
+  if (!this.hostElement || this._hostKeyGuardBound) return;
+  this._hostKeyGuardBound = true;
+  var self = this;
+  var stopBubbleWhenVisible = function (e) {
+    if (self.isModalVisible) {
+      e.stopPropagation();
+    }
+  };
+  this.addEventListener(this.hostElement, 'keydown', stopBubbleWhenVisible);
+  this.addEventListener(this.hostElement, 'keyup', stopBubbleWhenVisible);
+  this.addEventListener(this.hostElement, 'keypress', stopBubbleWhenVisible);
+};
 
 UIManager.prototype.getLanguageManager = function () {
   return this.languageManager || (window.modalManager && window.modalManager.languageManager) || null;
@@ -48,6 +63,7 @@ UIManager.prototype.createModal = function () {
     if (this.shadowRoot && this.shadowRoot.getElementById(window.SMART_BOOKMARK_CONSTANTS.MODAL_ID)) {
       // Modal 已存在，确保全局引用正确后直接使用
       window.smartBookmarkShadowRoot = this.shadowRoot;
+      this.bindHostKeyboardGuard();
       return;
     }
 
@@ -191,6 +207,9 @@ UIManager.prototype.createModal = function () {
   modalBackdrop.appendChild(modal);
   this.shadowRoot.appendChild(modalBackdrop);
   this.shadowRoot.appendChild(toast);
+
+  // 阻止 Shadow DOM 内部按键事件冒泡到宿主页面，避免触发宿主网页的单键快捷键
+  this.bindHostKeyboardGuard();
 
   // 修复布局问题
   this.setupModalLayout();
@@ -703,6 +722,7 @@ UIManager.prototype.cleanup = function () {
   this.selectedIndex = -1;
   this.currentMode = window.SMART_BOOKMARK_CONSTANTS.DEFAULT_MODE;
   this.isModalVisible = false;
+  this._hostKeyGuardBound = false;
 };
 
 /**

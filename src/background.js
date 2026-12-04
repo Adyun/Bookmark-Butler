@@ -264,6 +264,130 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 // 监听来自内容脚本的消息
+let queryHistoryWriteChain = Promise.resolve();
+const QUERY_HISTORY_STORAGE_KEY = 'queryHistory';
+const QUERY_HISTORY_MAX_DAYS = 90;
+const QUERY_HISTORY_MAX_BOOKMARKS_PER_QUERY = 20;
+const QUERY_HISTORY_MAX_QUERIES = 500;
+
+function recordQueryClickSerialized(rawQuery, bookmarkId) {
+  const normalizedQuery = typeof rawQuery === 'string'
+    ? rawQuery.toLowerCase().trim().replace(/\s+/g, ' ')
+    : '';
+  if (!normalizedQuery || !bookmarkId || !chrome.storage || !chrome.storage.local) {
+    return Promise.resolve({ success: false });
+  }
+
+  const task = queryHistoryWriteChain.then(() => new Promise((resolve) => {
+    chrome.storage.local.get([QUERY_HISTORY_STORAGE_KEY], (result) => {
+      if (chrome.runtime && chrome.runtime.lastError) {
+        resolve({ success: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+
+      const history = (result && result[QUERY_HISTORY_STORAGE_KEY] && typeof result[QUERY_HISTORY_STORAGE_KEY] === 'object')
+        ? result[QUERY_HISTORY_STORAGE_KEY]
+        : {};
+
+      if (!history[normalizedQuery] || typeof history[normalizedQuery] !== 'object') {
+        history[normalizedQuery] = {};
+      }
+
+      const queryEntry = history[normalizedQuery];
+      const prevLastUsed = queryEntry[bookmarkId] ? (Number(queryEntry[bookmarkId].lastUsed) || 0) : 0;
+      const now = Math.max(Date.now(), prevLastUsed + 1);
+
+      if (queryEntry[bookmarkId]) {
+        queryEntry[bookmarkId].count = (Number(queryEntry[bookmarkId].count) || 0) + 1;
+        queryEntry[bookmarkId].lastUsed = now;
+      } else {
+        queryEntry[bookmarkId] = { count: 1, lastUsed: now };
+      }
+
+      // 清理过期与超出上限的记录
+      const maxAge = QUERY_HISTORY_MAX_DAYS * 24 * 60 * 60 * 1000;
+      const entries = [];
+      for (const id of Object.keys(queryEntry)) {
+        const rec = queryEntry[id];
+        if (!rec || now - (Number(rec.lastUsed) || 0) > maxAge) {
+          delete queryEntry[id];
+        } else {
+          entries.push({ id, data: rec });
+        }
+      }
+      if (entries.length > QUERY_HISTORY_MAX_BOOKMARKS_PER_QUERY) {
+        entries.sort((a, b) => (Number(b.data.lastUsed) || 0) - (Number(a.data.lastUsed) || 0));
+        history[normalizedQuery] = {};
+        for (let i = 0; i < QUERY_HISTORY_MAX_BOOKMARKS_PER_QUERY; i++) {
+          history[normalizedQuery][entries[i].id] = entries[i].data;
+        }
+      }
+
+      const queryKeys = Object.keys(history);
+      if (queryKeys.length > QUERY_HISTORY_MAX_QUERIES) {
+        const scored = queryKeys.map((q) => {
+          const entry = history[q];
+          let maxLast = 0;
+          if (entry && typeof entry === 'object') {
+            for (const id of Object.keys(entry)) {
+              const t = Number(entry[id] && entry[id].lastUsed) || 0;
+              if (t > maxLast) maxLast = t;
+            }
+          }
+          return { q, maxLast };
+        }).sort((a, b) => b.maxLast - a.maxLast);
+        for (let k = QUERY_HISTORY_MAX_QUERIES; k < scored.length; k++) {
+          delete history[scored[k].q];
+        }
+      }
+
+      chrome.storage.local.set({ [QUERY_HISTORY_STORAGE_KEY]: history }, () => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve({ success: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve({ success: true, history });
+      });
+    });
+  }));
+
+  queryHistoryWriteChain = task.catch(() => {});
+  return task;
+}
+
+const ALLOWED_IMPORT_STORAGE_KEYS = [
+  'smart_bookmark_tags_v1',
+  'smart_bookmark_tag_filter_stats_v1',
+  'smart_bookmark_pins_v1',
+  QUERY_HISTORY_STORAGE_KEY
+];
+
+function writeImportDataSerialized(rawWriteData) {
+  if (!rawWriteData || typeof rawWriteData !== 'object' || !chrome.storage || !chrome.storage.local) {
+    return Promise.resolve({ success: false, error: 'Chrome storage API not available' });
+  }
+
+  const filteredData = {};
+  for (const key of ALLOWED_IMPORT_STORAGE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rawWriteData, key)) {
+      filteredData[key] = rawWriteData[key];
+    }
+  }
+
+  const task = queryHistoryWriteChain.then(() => new Promise((resolve) => {
+    chrome.storage.local.set(filteredData, () => {
+      if (chrome.runtime && chrome.runtime.lastError) {
+        resolve({ success: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      resolve({ success: true });
+    });
+  }));
+
+  queryHistoryWriteChain = task.catch(() => {});
+  return task;
+}
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (DEBUG) console.log("Message received in background script:", request);
 
@@ -318,7 +442,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               folders.push({
                 id: node.id,
                 title: node.title || tBackground('untitledFolder', language),
-                children: node.children || [],
                 bookmarkCount: bookmarkCount,
                 subFolderCount: subFolderCount,
                 parentId: node.parentId
@@ -479,6 +602,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true; // 保持消息通道开放，以便异步发送响应
   }
 
+  if (request.action === "recordQueryClick") {
+    recordQueryClickSerialized(request.query, request.bookmarkId).then((res) => {
+      sendResponse(res);
+    });
+    return true;
+  }
+
+  if (request.action === "importStorageData") {
+    writeImportDataSerialized(request.writeData).then((res) => {
+      sendResponse(res);
+    });
+    return true;
+  }
+
   // 处理来自fallback页面的消息
   if (request.action === "openNewTab") {
     const fallbackUrl = chrome.runtime.getURL('fallback.html');
@@ -537,6 +674,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 // 监听书签变化事件，并广播到前台页面，提示刷新缓存与数据
 const PERSISTENT_CACHE_KEY = 'smart_bookmark_cache';
+let isBookmarkImporting = false;
 
 function invalidatePersistentCache() {
   try {
@@ -551,6 +689,9 @@ function invalidatePersistentCache() {
 function broadcastBookmarksChanged(reason, payload) {
   try {
     invalidatePersistentCache();
+    if (isBookmarkImporting && reason !== 'importEnded') {
+      return;
+    }
     var message = { action: 'bookmarksChanged', reason: reason, payload: payload };
 
     chrome.tabs.query({}, function (tabs) {
@@ -578,8 +719,8 @@ if (chrome.bookmarks && chrome.bookmarks.onCreated) {
   chrome.bookmarks.onRemoved.addListener((id, removeInfo) => broadcastBookmarksChanged('removed', { id, removeInfo }));
   chrome.bookmarks.onChanged.addListener((id, changeInfo) => broadcastBookmarksChanged('changed', { id, changeInfo }));
   chrome.bookmarks.onMoved.addListener((id, moveInfo) => broadcastBookmarksChanged('moved', { id, moveInfo }));
-  if (chrome.bookmarks.onImportBegan) chrome.bookmarks.onImportBegan.addListener(() => broadcastBookmarksChanged('importBegan'));
-  if (chrome.bookmarks.onImportEnded) chrome.bookmarks.onImportEnded.addListener(() => broadcastBookmarksChanged('importEnded'));
+  if (chrome.bookmarks.onImportBegan) chrome.bookmarks.onImportBegan.addListener(() => { isBookmarkImporting = true; });
+  if (chrome.bookmarks.onImportEnded) chrome.bookmarks.onImportEnded.addListener(() => { isBookmarkImporting = false; broadcastBookmarksChanged('importEnded'); });
 }
 
 /**

@@ -7,6 +7,7 @@ function SearchIndex() {
   this.titleIndex = new Map(); // 标题倒排索引
   this.urlIndex = new Map();    // URL倒排索引
   this.trieIndex = null;        // Trie索引，用于前缀搜索
+  this.itemOrder = new Map();   // 记录原始输入顺序，确保同分结果与回退搜索排序一致
   this.built = false;           // 索引是否已构建
   this._buildGeneration = 0;    // 防并发构建代次标识
 }
@@ -21,6 +22,7 @@ SearchIndex.prototype.buildIndex = function (items, type, onComplete) {
   // 清空现有索引
   this.titleIndex.clear();
   this.urlIndex.clear();
+  this.itemOrder.clear();
   this.trieIndex = new Trie();
   this.built = false;
 
@@ -37,6 +39,9 @@ SearchIndex.prototype.buildIndex = function (items, type, onComplete) {
     // 每次处理一个分块，或直到时间超过 10ms，以免卡顿UI
     while (i < items.length && (performance.now() - start < 10)) {
       var item = items[i];
+      if (item && item.id != null && !self.itemOrder.has(item.id)) {
+        self.itemOrder.set(item.id, i);
+      }
 
       if (type === 'folders') {
         self.indexFolder(item);
@@ -88,14 +93,20 @@ SearchIndex.prototype.indexFolder = function (folder) {
 
   // 索引标签
   if (folder.tags && Array.isArray(folder.tags)) {
+    var seenTokens = {};
+    for (var fi = 0; fi < words.length; fi++) seenTokens[words[fi]] = true;
     for (var t = 0; t < folder.tags.length; t++) {
+      if (typeof folder.tags[t] !== 'string') continue;
       var tagText = folder.tags[t].toLowerCase();
       var tagWords = this.tokenize(tagText);
       for (var tw = 0; tw < tagWords.length; tw++) {
-        if (!this.titleIndex.has(tagWords[tw])) {
-          this.titleIndex.set(tagWords[tw], []);
+        var token = tagWords[tw];
+        if (seenTokens[token]) continue;
+        seenTokens[token] = true;
+        if (!this.titleIndex.has(token)) {
+          this.titleIndex.set(token, []);
         }
-        this.titleIndex.get(tagWords[tw]).push(folder);
+        this.titleIndex.get(token).push(folder);
       }
       this.trieIndex.insert(tagText, folder);
     }
@@ -109,6 +120,8 @@ SearchIndex.prototype.indexFolder = function (folder) {
 SearchIndex.prototype.indexBookmark = function (bookmark) {
   if (!bookmark || (!bookmark.title && !bookmark.url)) return;
 
+  var seenTitleTokens = {};
+
   // 索引标题
   if (bookmark.title) {
     var title = bookmark.title.toLowerCase();
@@ -116,6 +129,8 @@ SearchIndex.prototype.indexBookmark = function (bookmark) {
 
     for (var i = 0; i < titleWords.length; i++) {
       var word = titleWords[i];
+      if (seenTitleTokens[word]) continue;
+      seenTitleTokens[word] = true;
       if (!this.titleIndex.has(word)) {
         this.titleIndex.set(word, []);
       }
@@ -131,25 +146,29 @@ SearchIndex.prototype.indexBookmark = function (bookmark) {
     var url = bookmark.url.toLowerCase();
     var urlWords = this.tokenize(url);
 
-    for (var i = 0; i < urlWords.length; i++) {
-      var word = urlWords[i];
-      if (!this.urlIndex.has(word)) {
-        this.urlIndex.set(word, []);
+    for (var u = 0; u < urlWords.length; u++) {
+      var urlWord = urlWords[u];
+      if (!this.urlIndex.has(urlWord)) {
+        this.urlIndex.set(urlWord, []);
       }
-      this.urlIndex.get(word).push(bookmark);
+      this.urlIndex.get(urlWord).push(bookmark);
     }
   }
 
   // 索引标签
   if (bookmark.tags && Array.isArray(bookmark.tags)) {
     for (var t = 0; t < bookmark.tags.length; t++) {
+      if (typeof bookmark.tags[t] !== 'string') continue;
       var tagText = bookmark.tags[t].toLowerCase();
       var tagWords = this.tokenize(tagText);
       for (var tw = 0; tw < tagWords.length; tw++) {
-        if (!this.titleIndex.has(tagWords[tw])) {
-          this.titleIndex.set(tagWords[tw], []);
+        var tagToken = tagWords[tw];
+        if (seenTitleTokens[tagToken]) continue;
+        seenTitleTokens[tagToken] = true;
+        if (!this.titleIndex.has(tagToken)) {
+          this.titleIndex.set(tagToken, []);
         }
-        this.titleIndex.get(tagWords[tw]).push(bookmark);
+        this.titleIndex.get(tagToken).push(bookmark);
       }
       this.trieIndex.insert(tagText, bookmark);
     }
@@ -226,117 +245,192 @@ SearchIndex.prototype.tokenize = function (text) {
 };
 
 /**
- * 使用索引搜索
- * @param {string} query - 搜索查询
- * @param {string} type - 搜索类型 ('folders' 或 'bookmarks')
- * @returns {Array} 搜索结果
+ * 将查询词转换为保证无漏召回的最小探针集合（避免查询时拆出单字符造成全量召回）
+ * 索引保证任意词的所有长度 1..3 子串均已入库，因此对长度 >3 的子词提取步长为 3 的覆盖 3-gram 并取交集即可保证 100% 召回
+ * @param {string} queryLower
+ * @returns {Array<string>|null} 纯标点查询返回 null 以交由回退扫描
  */
-SearchIndex.prototype.search = function (query, type) {
-  if (!this.built || !query) return [];
+SearchIndex.prototype.extractQueryProbes = function (queryLower) {
+  var trimmed = (queryLower || '').trim();
+  if (!trimmed) return [];
 
-  var queryLower = query.toLowerCase();
-  var results = new Map(); // 使用Map去重
+  var keywords = trimmed.split(/\s+/).filter(function (k) { return k.length > 0; });
+  var probes = [];
+  var seen = {};
 
-  // 1. 使用Trie索引进行前缀搜索
-  var prefixResults = this.trieIndex.searchPrefix(queryLower);
-  for (var i = 0; i < prefixResults.length; i++) {
-    var item = prefixResults[i];
-    results.set(item.id, item);
-  }
-
-  // 2. 使用倒排索引进行词搜索
-  var queryWords = this.tokenize(queryLower);
-  for (var j = 0; j < queryWords.length; j++) {
-    var word = queryWords[j];
-
-    // 搜索标题索引
-    var titleMatches = this.titleIndex.get(word);
-    if (titleMatches) {
-      for (var k = 0; k < titleMatches.length; k++) {
-        var item = titleMatches[k];
-        results.set(item.id, item);
-      }
+  for (var i = 0; i < keywords.length; i++) {
+    var subTokens = keywords[i].split(/[\s\-_\.\/:]+/).filter(function (s) { return s.length > 0; });
+    if (subTokens.length === 0) {
+      return null;
     }
 
-    // 如果是书签搜索，也搜索URL索引
-    if (type === 'bookmarks') {
-      var urlMatches = this.urlIndex.get(word);
-      if (urlMatches) {
-        for (var l = 0; l < urlMatches.length; l++) {
-          var item = urlMatches[l];
-          results.set(item.id, item);
+    for (var j = 0; j < subTokens.length; j++) {
+      var token = subTokens[j];
+      if (token.length <= 3) {
+        if (!seen[token]) {
+          seen[token] = true;
+          probes.push(token);
+        }
+      } else {
+        for (var pos = 0; pos <= token.length - 3; pos += 3) {
+          var gram = token.substring(pos, pos + 3);
+          if (!seen[gram]) {
+            seen[gram] = true;
+            probes.push(gram);
+          }
+        }
+        var tail = token.substring(token.length - 3);
+        if (!seen[tail]) {
+          seen[tail] = true;
+          probes.push(tail);
         }
       }
     }
   }
 
-  // 转换为数组并计算分数
-  var finalResults = Array.from(results.values());
-  var filteredResults = [];
+  return probes;
+};
 
-  for (var m = 0; m < finalResults.length; m++) {
-    finalResults[m].score = this.calculateScore(finalResults[m], query);
-    // 只包含有匹配分数的项目
-    if (finalResults[m].score > 0) {
-      filteredResults.push(finalResults[m]);
+/**
+ * 复制项目并附加分数（不原地修改原始对象）
+ */
+function cloneItemWithScore(item, score, type) {
+  var cloned = {
+    id: item.id,
+    title: item.title,
+    score: score,
+    tags: Array.isArray(item.tags) ? item.tags.slice() : []
+  };
+
+  if (type === 'folders') {
+    cloned.bookmarkCount = item.bookmarkCount;
+    cloned.subFolderCount = item.subFolderCount;
+    cloned.activity = item.activity;
+    cloned.parentId = item.parentId;
+  } else {
+    cloned.url = item.url;
+    cloned.parentId = item.parentId;
+  }
+
+  return cloned;
+}
+
+/**
+ * 使用索引搜索（与回退搜索共用同一套打分逻辑，且不原地修改原始数据）
+ * @param {string} query - 搜索查询
+ * @param {string} type - 搜索类型 ('folders' 或 'bookmarks')
+ * @param {Function} [scoreFn] - 统一打分函数
+ * @returns {Array|null} 搜索结果，无法走索引时返回 null
+ */
+SearchIndex.prototype.search = function (query, type, scoreFn) {
+  if (!this.built || !query) return [];
+
+  var queryLower = query.toLowerCase();
+  var probes = this.extractQueryProbes(queryLower);
+  if (probes === null) {
+    return null;
+  }
+  if (probes.length === 0) {
+    return [];
+  }
+
+  // 为每个探针收集 postings 列表，按估算规模从小到大排序后再求交集
+  var probeBuckets = [];
+  for (var p = 0; p < probes.length; p++) {
+    var probe = probes[p];
+    var titleMatches = this.titleIndex.get(probe) || null;
+    var urlMatches = type === 'bookmarks' ? (this.urlIndex.get(probe) || null) : null;
+    var estimatedSize = (titleMatches ? titleMatches.length : 0) + (urlMatches ? urlMatches.length : 0);
+    if (estimatedSize === 0) {
+      return [];
+    }
+    probeBuckets.push({
+      titleMatches: titleMatches,
+      urlMatches: urlMatches,
+      size: estimatedSize
+    });
+  }
+
+  probeBuckets.sort(function (a, b) {
+    return a.size - b.size;
+  });
+
+  // 从最小桶构建初始候选集
+  var candidates = new Map();
+  var firstBucket = probeBuckets[0];
+  if (firstBucket.titleMatches) {
+    for (var f1 = 0; f1 < firstBucket.titleMatches.length; f1++) {
+      var item1 = firstBucket.titleMatches[f1];
+      if (item1 && item1.id != null) candidates.set(item1.id, item1);
+    }
+  }
+  if (firstBucket.urlMatches) {
+    for (var f2 = 0; f2 < firstBucket.urlMatches.length; f2++) {
+      var item2 = firstBucket.urlMatches[f2];
+      if (item2 && item2.id != null) candidates.set(item2.id, item2);
     }
   }
 
-  // 按分数排序
+  // 与其余探针桶求交集
+  for (var b = 1; b < probeBuckets.length && candidates.size > 0; b++) {
+    var bucket = probeBuckets[b];
+    var nextCandidates = new Map();
+    if (bucket.titleMatches) {
+      for (var t1 = 0; t1 < bucket.titleMatches.length; t1++) {
+        var tItem = bucket.titleMatches[t1];
+        if (tItem && candidates.has(tItem.id)) {
+          nextCandidates.set(tItem.id, tItem);
+        }
+      }
+    }
+    if (bucket.urlMatches) {
+      for (var u1 = 0; u1 < bucket.urlMatches.length; u1++) {
+        var uItem = bucket.urlMatches[u1];
+        if (uItem && candidates.has(uItem.id)) {
+          nextCandidates.set(uItem.id, uItem);
+        }
+      }
+    }
+    candidates = nextCandidates;
+  }
+
+  // 使用统一打分函数计算分数，并复制对象避免原地改写 score
+  var finalResults = Array.from(candidates.values());
+  var filteredResults = [];
+
+  for (var m = 0; m < finalResults.length; m++) {
+    var candidate = finalResults[m];
+    var score = typeof scoreFn === 'function'
+      ? scoreFn(candidate, query)
+      : this.calculateScore(candidate, query);
+    if (score > 0) {
+      filteredResults.push(cloneItemWithScore(candidate, score, type));
+    }
+  }
+
+  var itemOrder = this.itemOrder;
   filteredResults.sort(function (a, b) {
-    return b.score - a.score;
+    if (b.score !== a.score) return b.score - a.score;
+    var orderA = itemOrder.has(a.id) ? itemOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
+    var orderB = itemOrder.has(b.id) ? itemOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
+    return orderA - orderB;
   });
 
   return filteredResults;
 };
 
 /**
- * 计算搜索分数
+ * 计算搜索分数（兜底实现，与 SearchEngine 保持一致）
  * @param {Object} item - 搜索结果项
  * @param {string} query - 搜索查询
  * @returns {number} 分数
  */
 SearchIndex.prototype.calculateScore = function (item, query) {
-  var queryLower = query.toLowerCase();
-  var score = 0;
-
-  // 标题匹配
-  if (item.title) {
-    var title = item.title.toLowerCase();
-    if (title === queryLower) {
-      score += 1.0; // 完全匹配
-    } else if (title.indexOf(queryLower) === 0) {
-      score += 0.8; // 前缀匹配
-    } else if (title.indexOf(queryLower) > -1) {
-      score += 0.5; // 包含匹配
-    }
+  if (!item || !query) return 0;
+  if (item.url) {
+    return SearchEngine.prototype.calculateBookmarkScore(item, query);
   }
-
-  // 标签匹配
-  if (item.tags && Array.isArray(item.tags)) {
-    var tagScore = 0;
-    for (var t = 0; t < item.tags.length; t++) {
-      var tag = item.tags[t].toLowerCase();
-      if (tag === queryLower) {
-        tagScore = Math.max(tagScore, 0.7);
-      } else if (tag.indexOf(queryLower) === 0) {
-        tagScore = Math.max(tagScore, 0.55);
-      } else if (tag.indexOf(queryLower) > -1) {
-        tagScore = Math.max(tagScore, 0.4);
-      }
-    }
-    score = Math.max(score, tagScore);
-  }
-
-  // URL匹配（仅书签）
-  if (item.url && queryLower.length > 2) {
-    var url = item.url.toLowerCase();
-    if (url.indexOf(queryLower) > -1) {
-      score += 0.3; // URL匹配权重较低
-    }
-  }
-
-  return Math.min(score, 1.0);
+  return SearchEngine.prototype.calculateFolderScore(item, query);
 };
 
 /**
@@ -457,31 +551,27 @@ SearchEngine.prototype.buildIndexes = function (folders, bookmarks) {
  * @returns {Array} 匹配的文件夹，按相关性排序
  */
 SearchEngine.prototype.search = function (query, folders) {
+  var list = Array.isArray(folders) ? folders : [];
   if (!query || query.trim() === '') {
-    // 如果没有搜索词或只有空格，返回所有文件夹
-    for (var i = 0; i < folders.length; i++) {
-      folders[i].score = 1;
+    // 返回浅拷贝并附加默认分数，不原地改写原始对象
+    var emptyResults = [];
+    for (var i = 0; i < list.length; i++) {
+      emptyResults.push(cloneItemWithScore(list[i], 1, 'folders'));
     }
-    return folders;
+    return emptyResults;
   }
 
-  var indexedResults = [];
-  var fallbackResults = [];
-
-  // 如果索引已构建，使用索引搜索
   if (this.indexBuilt) {
-    indexedResults = this.folderIndex.search(query, 'folders');
+    var self = this;
+    var indexedResults = this.folderIndex.search(query, 'folders', function (item, q) {
+      return self.calculateFolderScore(item, q);
+    });
+    if (indexedResults !== null) {
+      return indexedResults;
+    }
   }
 
-  // 条件 fallback：索引未构建、结果不足或多关键词时执行全量搜索
-  if (this.shouldUseFallbackSearch(query, indexedResults)) {
-    fallbackResults = this.fallbackSearch(query, folders, 'folders');
-  }
-
-  // 合并结果并去重
-  var combinedResults = this.combineSearchResults(indexedResults, fallbackResults);
-
-  return combinedResults;
+  return this.fallbackSearch(query, list, 'folders');
 };
 
 /**
@@ -491,39 +581,32 @@ SearchEngine.prototype.search = function (query, folders) {
  * @returns {Array} 匹配的书签，按相关性排序
  */
 SearchEngine.prototype.searchBookmarks = function (query, bookmarks) {
+  var list = Array.isArray(bookmarks) ? bookmarks : [];
   if (!query || query.trim() === '') {
-    // 如果没有搜索词或只有空格，返回所有书签
-    for (var i = 0; i < bookmarks.length; i++) {
-      bookmarks[i].score = 1;
+    // 返回浅拷贝并附加默认分数，不原地改写原始对象
+    var emptyResults = [];
+    for (var i = 0; i < list.length; i++) {
+      emptyResults.push(cloneItemWithScore(list[i], 1, 'bookmarks'));
     }
-    return bookmarks;
+    return emptyResults;
   }
 
-  var indexedResults = [];
-  var fallbackResults = [];
-
-  // 如果索引已构建，使用索引搜索
   if (this.indexBuilt) {
-    indexedResults = this.bookmarkIndex.search(query, 'bookmarks');
+    var self = this;
+    var indexedResults = this.bookmarkIndex.search(query, 'bookmarks', function (item, q) {
+      return self.calculateBookmarkScore(item, q);
+    });
+    if (indexedResults !== null) {
+      return indexedResults;
+    }
   }
 
-  // 条件 fallback：索引未构建、结果不足或多关键词时执行全量搜索
-  if (this.shouldUseFallbackSearch(query, indexedResults)) {
-    fallbackResults = this.fallbackSearch(query, bookmarks, 'bookmarks');
-  }
-
-  // 合并结果并去重
-  var combinedResults = this.combineSearchResults(indexedResults, fallbackResults);
-
-  return combinedResults;
+  return this.fallbackSearch(query, list, 'bookmarks');
 };
 
 SearchEngine.prototype.shouldUseFallbackSearch = function (query, indexedResults) {
   if (!this.indexBuilt) return true;
-  if (!indexedResults || indexedResults.length < 3) return true;
-  var trimmed = (query || '').trim();
-  if (!trimmed) return false;
-  if (/\s/.test(trimmed)) return true;
+  if (indexedResults === null) return true;
   return false;
 };
 
@@ -547,28 +630,9 @@ SearchEngine.prototype.fallbackSearch = function (query, items, type) {
       score = this.calculateBookmarkScore(item, query);
     }
 
-    // 确保复制所有必要的属性
-    var itemWithScore = {
-      id: item.id,
-      title: item.title,
-      score: score,
-      tags: item.tags || []
-    };
-
-    if (type === 'folders') {
-      itemWithScore.children = item.children;
-      itemWithScore.bookmarkCount = item.bookmarkCount;
-      itemWithScore.subFolderCount = item.subFolderCount;
-      itemWithScore.activity = item.activity;
-      itemWithScore.parentId = item.parentId;
-    } else {
-      itemWithScore.url = item.url;
-      itemWithScore.parentId = item.parentId;
-    }
-
     // 只添加有匹配分数的项目（分数大于0）
     if (score > 0) {
-      itemsWithScore.push(itemWithScore);
+      itemsWithScore.push(cloneItemWithScore(item, score, type));
     }
   }
 
@@ -592,28 +656,60 @@ SearchEngine.prototype.calculateScore = function (folderName, query) {
 };
 
 /**
- * 计算文件夹匹配分数（标题 + 标签）
+ * 计算单个关键词的文件夹匹配分数（标题 + 标签）
+ */
+SearchEngine.prototype.calculateSingleKeywordFolderScore = function (title, tags, keyword) {
+  var titleScore = 0;
+  if (title === keyword) {
+    titleScore = 1;
+  } else if (title.indexOf(keyword) === 0) {
+    titleScore = 0.8;
+  } else if (title.indexOf(keyword) > -1) {
+    titleScore = 0.5;
+  }
+
+  var tagScore = 0;
+  if (tags && Array.isArray(tags)) {
+    for (var t = 0; t < tags.length; t++) {
+      if (typeof tags[t] !== 'string') continue;
+      var tag = tags[t].toLowerCase();
+      if (tag === keyword) {
+        tagScore = Math.max(tagScore, 0.7);
+      } else if (tag.indexOf(keyword) === 0) {
+        tagScore = Math.max(tagScore, 0.55);
+      } else if (tag.indexOf(keyword) > -1) {
+        tagScore = Math.max(tagScore, 0.4);
+      }
+    }
+  }
+
+  return Math.max(titleScore, tagScore);
+};
+
+/**
+ * 计算文件夹匹配分数（标题 + 标签，支持多关键词）
  * @param {Object} folder - 文件夹对象
  * @param {string} query - 搜索关键词
  * @returns {number} 匹配分数 (0-1)
  */
 SearchEngine.prototype.calculateFolderScore = function (folder, query) {
-  var titleScore = this.calculateScore(folder.title, query);
-  var tagScore = 0;
-  if (folder.tags && Array.isArray(folder.tags)) {
-    var searchTerm = query.toLowerCase().trim();
-    for (var t = 0; t < folder.tags.length; t++) {
-      var tag = folder.tags[t].toLowerCase();
-      if (tag === searchTerm) {
-        tagScore = Math.max(tagScore, 0.7);
-      } else if (tag.indexOf(searchTerm) === 0) {
-        tagScore = Math.max(tagScore, 0.55);
-      } else if (tag.indexOf(searchTerm) > -1) {
-        tagScore = Math.max(tagScore, 0.4);
-      }
-    }
+  if (!folder || !query) return 0;
+
+  var title = folder.title ? folder.title.toLowerCase() : '';
+  var searchTerm = query.toLowerCase().trim();
+  if (!searchTerm) return 1;
+
+  var keywords = searchTerm.split(/\s+/).filter(function (k) { return k.length > 0; });
+  if (keywords.length === 0) return 1;
+
+  var tags = folder.tags || [];
+  var total = 0;
+  for (var i = 0; i < keywords.length; i++) {
+    var score = this.calculateSingleKeywordFolderScore(title, tags, keywords[i]);
+    if (score === 0) return 0;
+    total += score;
   }
-  return Math.max(titleScore, tagScore);
+  return total / keywords.length;
 };
 
 /**
@@ -735,6 +831,7 @@ SearchEngine.prototype.calculateSingleKeywordBookmarkScore = function (title, ur
   var tagScore = 0;
   if (tags && Array.isArray(tags)) {
     for (var t = 0; t < tags.length; t++) {
+      if (typeof tags[t] !== 'string') continue;
       var tag = tags[t].toLowerCase();
       if (tag === keyword) {
         tagScore = Math.max(tagScore, 0.7);

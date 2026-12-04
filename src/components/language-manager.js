@@ -528,10 +528,10 @@ LanguageManager.prototype.updateUI = function () {
       if (window.modalManager.uiManager &&
         window.modalManager.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_FOLDER_SELECT) {
         if (typeof window.modalManager.updateFolderList === 'function') {
-          window.modalManager.updateFolderList();
+          window.modalManager.updateFolderList({ preserveSelection: true });
         }
       } else if (typeof window.modalManager.updateBookmarkList === 'function') {
-        window.modalManager.updateBookmarkList();
+        window.modalManager.updateBookmarkList({ preserveSelection: true });
       }
     }
   }
