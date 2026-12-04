@@ -311,10 +311,13 @@ keyboardManager.navigateToLast();
 | `Escape` | 关闭Modal |
 | `Space` | 切换模式（搜索框为空时） |
 | `Enter` | 确认当前选择 |
+| `Tab` | 搜索模式循环切换类型筛选；添加模式循环切换焦点 |
+| `Backspace` | 返回上一级目录（搜索框为空时） |
+| `Delete` | 删除当前选中书签（焦点不在搜索框时） |
 | `ArrowUp` | 向上选择 |
 | `ArrowDown` | 向下选择 |
-| `Home` | 选择第一项 |
-| `End` | 选择最后一项 |
+| `Home` | 选择第一项（焦点不在搜索框时） |
+| `End` | 选择最后一项（焦点不在搜索框时） |
 | `PageUp` | 向上翻页 |
 | `PageDown` | 向下翻页 |
 
@@ -329,8 +332,8 @@ keyboardManager.navigateToLast();
 
 ## ModalManager
 
-**文件:** `src/modal/modal-manager.js`  
-**职责:** 主控制器，协调各组件工作
+**文件:** `src/modal/modal-manager-core.js`、`modal-manager-data.js`、`modal-manager-search.js`、`modal-manager-render.js`、`modal-manager-navigation.js`、`modal-manager-export.js`  
+**职责:** 主控制器，协调 UI、主题、多语言、键盘导航、虚拟滚动及标签/置顶/导入导出模块工作
 
 ### 构造函数
 

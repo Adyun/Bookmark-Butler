@@ -33,7 +33,12 @@ src/
 │   ├── theme-manager.js        # 主题管理器 (280行)
 │   └── keyboard-manager.js     # 键盘管理器 (320行)
 ├── modal/
-│   └── modal-manager.js        # 主控制器 (600行)
+│   ├── modal-manager-core.js        # 核心初始化、事件与状态协调
+│   ├── modal-manager-data.js        # 书签/目录异步加载与索引构建
+│   ├── modal-manager-search.js      # 搜索与筛选栏/标签弹层控制
+│   ├── modal-manager-render.js      # 虚拟列表卡片渲染
+│   ├── modal-manager-navigation.js  # 目录钻取、右键菜单、查重、删除与标签编辑
+│   └── modal-manager-export.js      # 全局导出
 ├── utils/                      # 工具函数（保持不变）
 └── styles/                     # 样式文件（优化布局）
 ```
@@ -353,7 +358,7 @@ UIManager.prototype.cleanup = function () {
 
 1. **确定组件归属**：新功能应该属于哪个组件？
 2. **遵循接口规范**：使用现有的通信机制
-3. **手动验证**：当前无自动化测试，新增功能需补充手动验证步骤
+3. **补充自动化测试**：运行 `npm test`（`node --test tests/*.test.cjs`）验证回归，并对浏览器端交互做手动核验
 4. **文档更新**：更新相关文档
 
 示例 - 添加新的键盘快捷键：

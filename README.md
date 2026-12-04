@@ -42,11 +42,15 @@ Bookmark Butler 是一款面向 Chrome 与 Edge 等兼容浏览器的书签管�
 
 ### 本地打包
 
-1. 准备好品牌素材、截图和商店文案。
-2. 打开 `chrome://extensions/`。
-3. 使用 `Pack extension` 生成可分发安装包。
-4. 将安装包用于本地分发或手动测试。
-5. 如需再次提交商店，请同步更新权限用途说明和隐私说明。
+上传 Google Chrome 商店或 Microsoft Edge 商店时，请仅打包扩展运行时必需文件（`manifest.json` 位于压缩包根目录），排除 `docs/`、`tests/`、`node_modules/`、`.git/`、`package.json` 等开发文件：
+
+- `manifest.json`
+- `fallback.html`、`fallback.js`
+- `src/`
+- `icons/`
+- `LICENSE`
+
+如需在本地测试打包安装，也可以在 `chrome://extensions/` 使用 `Pack extension` 或加载已解压目录。提交商店更新时，请同步核对权限说明与 [PRIVACY_POLICY.md](PRIVACY_POLICY.md)。
 
 ## 使用方式
 
@@ -97,6 +101,10 @@ Bookmark Butler 采用本地优先设计，主要在浏览器本地运行。
 ```text
 Bookmark-Butler/
 ├── manifest.json
+├── fallback.html
+├── fallback.js
+├── PRIVACY_POLICY.md
+├── package.json
 ├── src/
 │   ├── background.js
 │   ├── content-script.js
@@ -125,6 +133,10 @@ Bookmark-Butler/
 │       ├── search-engine.js
 │       ├── sorting-algorithm.js
 │       └── tag-manager.js
+├── tests/
+│   ├── data-export-import.test.cjs
+│   ├── fixes-regression.test.cjs
+│   └── folder-refresh.test.cjs
 ├── icons/
 └── docs/
 ```
@@ -143,8 +155,11 @@ cd Bookmark-Butler
 ### 可用脚本
 
 ```bash
+npm test
 npm run lint
 ```
+
+> 说明：`npm test` 使用 Node 内置测试运行器执行 `tests/*.test.cjs` 单元测试与回归测试。
 
 ## 商店上架说明
 
