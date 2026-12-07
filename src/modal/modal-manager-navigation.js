@@ -274,6 +274,15 @@ ModalManager.prototype.dismissDeleteDialog = function () {
 };
 
 /**
+ * 主动关闭旧版 v1 备份导入确认对话框
+ */
+ModalManager.prototype.dismissLegacyImportDialog = function () {
+  if (typeof this.legacyImportDialogCleanup === 'function') {
+    this.legacyImportDialogCleanup();
+  }
+};
+
+/**
  * 关闭右键上下文菜单
  */
 ModalManager.prototype.dismissContextMenu = function () {
@@ -535,6 +544,206 @@ ModalManager.prototype.handleContextMenuAction = function (action, item, itemTyp
       console.warn('Unknown context menu action:', action);
       break;
   }
+};
+
+/**
+ * 显示旧版 v1 备份导入二次确认对话框（防止跨设备误覆盖导致标签错位）
+ * @param {Object} info - importData 返回的确认上下文
+ * @returns {Promise<boolean>} 用户是否确认继续导入
+ */
+ModalManager.prototype.confirmLegacyV1Import = function (info) {
+  var self = this;
+  this.dismissLegacyImportDialog();
+
+  var root = this.getRoot();
+  if (!root || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return Promise.resolve(false);
+  }
+
+  return new Promise(function (resolve) {
+    var titleText = self.languageManager ? self.languageManager.t('legacyImportTitle') : '检测到旧版 v1 备份';
+    var messageText = self.languageManager
+      ? self.languageManager.t('legacyImportMessage')
+      : '该备份不含书签网址信息，跨设备导入会导致标签映射到错误的网址。建议在原设备更新扩展后重新导出 v2 备份；若确认仅在原设备恢复，可继续导入。';
+    var stats = info && info.legacyStats ? info.legacyStats : null;
+    if (stats && stats.missingLocalIds > 0 && stats.totalIds > 0) {
+      var missingHint = self.languageManager
+        ? self.languageManager.format('legacyImportMissingHint', {
+            missing: stats.missingLocalIds,
+            total: stats.totalIds
+          })
+        : ('（本机未找到其中 ' + stats.missingLocalIds + '/' + stats.totalIds + ' 个旧 ID，大概率来自其他设备）');
+      messageText += missingHint;
+    }
+    var cancelBtnText = self.languageManager ? self.languageManager.t('cancelBtn') : '取消';
+    var confirmBtnText = self.languageManager ? self.languageManager.t('legacyImportConfirmBtn') : '仍要导入（仅限本机）';
+
+    var overlay = document.createElement('div');
+    overlay.className = 'smart-bookmark-delete-overlay';
+    overlay.style.pointerEvents = 'auto';
+    overlay.setAttribute('role', 'presentation');
+    overlay.innerHTML =
+      '<div class="smart-bookmark-delete-dialog" role="dialog" aria-modal="true">' +
+      '<div class="smart-bookmark-delete-header">' +
+      '<span class="smart-bookmark-delete-icon-large">⚠️</span>' +
+      '<h3 class="smart-bookmark-delete-title">' + self.escapeHtml(titleText) + '</h3>' +
+      '</div>' +
+      '<div class="smart-bookmark-delete-body">' +
+      '<div class="smart-bookmark-delete-message">' + self.escapeHtml(messageText) + '</div>' +
+      '</div>' +
+      '<div class="smart-bookmark-delete-footer">' +
+      '<button class="smart-bookmark-btn smart-bookmark-btn-secondary" data-action="cancel">' +
+      self.escapeHtml(cancelBtnText) +
+      '</button>' +
+      '<button class="smart-bookmark-btn smart-bookmark-btn-destructive" data-action="confirm">' +
+      self.escapeHtml(confirmBtnText) +
+      '</button>' +
+      '</div>' +
+      '</div>';
+
+    // 同步主题CSS变量
+    var modalElement = root.getElementById ? root.getElementById(window.SMART_BOOKMARK_CONSTANTS.MODAL_ID) : null;
+    if (modalElement && window.getComputedStyle) {
+      try {
+        var modalStyles = window.getComputedStyle(modalElement);
+        var themeVarKeys = [
+          '--sb-background', '--sb-foreground', '--sb-muted', '--sb-muted-foreground',
+          '--sb-border', '--sb-input', '--sb-primary', '--sb-primary-foreground',
+          '--sb-primary-hover', '--sb-secondary', '--sb-secondary-foreground',
+          '--sb-accent', '--sb-accent-foreground', '--sb-ring', '--sb-ring-light',
+          '--sb-radius', '--sb-destructive', '--sb-destructive-foreground'
+        ];
+        for (var p = 0; p < themeVarKeys.length; p++) {
+          var propValue = modalStyles.getPropertyValue(themeVarKeys[p]);
+          if (propValue) {
+            overlay.style.setProperty(themeVarKeys[p], propValue);
+          }
+        }
+      } catch (e) { }
+    }
+
+    root.appendChild(overlay);
+    self.isLegacyImportDialogOpen = true;
+
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(function () {
+        overlay.classList.add('active');
+      });
+    } else {
+      overlay.classList.add('active');
+    }
+
+    var settled = false;
+    var buttons = overlay.querySelectorAll('[data-action]');
+
+    var cleanup = function (skipAnimation) {
+      self.isLegacyImportDialogOpen = false;
+      self.legacyImportDialogCleanup = null;
+      document.removeEventListener('keydown', keydownHandler, true);
+
+      if (skipAnimation) {
+        if (overlay.parentNode) overlay.remove();
+        return;
+      }
+
+      overlay.classList.remove('active');
+      setTimeout(function () {
+        if (overlay.parentNode) overlay.remove();
+      }, 200);
+    };
+
+    var finish = function (confirmed, skipAnimation) {
+      if (settled) return;
+      settled = true;
+      cleanup(skipAnimation);
+      resolve(!!confirmed);
+    };
+
+    self.legacyImportDialogCleanup = function () {
+      finish(false, true);
+    };
+
+    var keydownHandler = function (e) {
+      if (!self.isLegacyImportDialogOpen) return;
+
+      var key = e.key;
+      var blockedKeys = {
+        Escape: true, Backspace: true, ' ': true, Enter: true,
+        ArrowUp: true, ArrowDown: true, Home: true, End: true,
+        PageUp: true, PageDown: true, Tab: true, Delete: true
+      };
+
+      if (key === 'Tab') {
+        if (buttons.length > 0) {
+          var activeElement = (root && root.activeElement) || document.activeElement;
+          var currentIndex = -1;
+          for (var i = 0; i < buttons.length; i++) {
+            if (buttons[i] === activeElement) {
+              currentIndex = i;
+              break;
+            }
+          }
+          var nextIndex = e.shiftKey
+            ? (currentIndex <= 0 ? buttons.length - 1 : currentIndex - 1)
+            : (currentIndex >= buttons.length - 1 ? 0 : currentIndex + 1);
+          buttons[nextIndex].focus();
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        return;
+      }
+
+      if (key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        finish(false);
+        return;
+      }
+
+      if (key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        var active = (root && root.activeElement) || document.activeElement;
+        if (active && typeof active.closest === 'function') {
+          var actionEl = active.closest('[data-action]');
+          if (actionEl) {
+            finish(actionEl.getAttribute('data-action') === 'confirm');
+          }
+        }
+        return;
+      }
+
+      if (blockedKeys[key]) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      }
+    };
+
+    document.addEventListener('keydown', keydownHandler, true);
+
+    for (var j = 0; j < buttons.length; j++) {
+      buttons[j].addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(this.getAttribute('data-action') === 'confirm');
+      });
+    }
+
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay) {
+        finish(false);
+      }
+    });
+
+    // 默认聚焦取消按钮（安全选择）
+    if (buttons.length > 0 && typeof buttons[0].focus === 'function') {
+      buttons[0].focus();
+    }
+  });
 };
 
 /**

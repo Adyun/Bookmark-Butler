@@ -56,6 +56,8 @@ function ModalManager() {
   this.duplicateDialogCleanup = null;
   this.isDeleteDialogOpen = false;
   this.deleteDialogCleanup = null;
+  this.isLegacyImportDialogOpen = false;
+  this.legacyImportDialogCleanup = null;
   this.isContextMenuOpen = false;
   this.contextMenuCleanup = null;
   this.isTagEditorOpen = false;
@@ -145,22 +147,10 @@ ModalManager.prototype.initializeComponents = function () {
       } catch (e) { }
     });
 
-    // 监听标签变化
+    // 监听标签变化（包括跨标签页导入/编辑标签后的 storage 同步）
     window.SMART_BOOKMARK_TAGS.addChangeListener(function () {
       try {
-        var allTags = self.getAvailableFilterTags();
-        if (self.uiManager && typeof self.uiManager.updateTagFilterTabs === 'function') {
-          self.uiManager.updateTagFilterTabs(allTags, self.currentTagFilter);
-        }
-        if (self.isTagFilterPopoverOpen && typeof self.renderTagFilterPopoverList === 'function') {
-          self.renderTagFilterPopoverList(self.tagFilterPopoverSearch || '');
-        }
-        // 刷新列表
-        if (self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
-          self.updateBookmarkList();
-        } else {
-          self.updateFolderList();
-        }
+        self.syncTagsFromManager();
       } catch (e) { }
     });
   }
@@ -456,23 +446,35 @@ ModalManager.prototype.bindEvents = function () {
             if (result.success) {
               window.SMART_BOOKMARK_HELPERS.showToast('✅ ' + (self.languageManager.currentLanguage === 'zh' ? '导出成功' : 'Export success') + ' (' + result.message + ')');
             } else {
-              window.SMART_BOOKMARK_HELPERS.showToast('❌ ' + (self.languageManager.currentLanguage === 'zh' ? '导出失败' : 'Export failed') + ': ' + result.message);
+              window.SMART_BOOKMARK_HELPERS.showToast('❌ ' + (self.languageManager.currentLanguage === 'zh' ? '导出失败' : 'Export failed') + ': ' + result.message, true);
             }
           });
         }
       } else if (actionName === 'import') {
         if (window.SMART_BOOKMARK_DATA_IO && typeof window.SMART_BOOKMARK_DATA_IO.pickFileAndImport === 'function') {
-          window.SMART_BOOKMARK_DATA_IO.pickFileAndImport().then(function (result) {
+          window.SMART_BOOKMARK_DATA_IO.pickFileAndImport({
+            confirmLegacyV1: function (info) {
+              return typeof self.confirmLegacyV1Import === 'function'
+                ? self.confirmLegacyV1Import(info)
+                : Promise.resolve(false);
+            }
+          }).then(function (result) {
             if (result.success) {
               window.SMART_BOOKMARK_HELPERS.showToast('✅ ' + (self.languageManager.currentLanguage === 'zh' ? '导入成功' : 'Import success') + ' (' + result.message + ')');
-              // 刷新当前列表
+              if (window.SMART_BOOKMARK_API && typeof window.SMART_BOOKMARK_API.clearCache === 'function') {
+                window.SMART_BOOKMARK_API.clearCache();
+              }
+              if (typeof self.syncTagsFromManager === 'function') {
+                self.syncTagsFromManager({ skipRender: true });
+              }
+              // 刷新当前列表（强制刷新目录与书签树）
               if (self.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
-                self.loadBookmarks();
+                self.loadBookmarks({ refreshFolders: true });
               } else {
                 self.loadFolders();
               }
             } else if (!result.cancelled) {
-              window.SMART_BOOKMARK_HELPERS.showToast('❌ ' + (self.languageManager.currentLanguage === 'zh' ? '导入失败' : 'Import failed') + ': ' + result.message);
+              window.SMART_BOOKMARK_HELPERS.showToast('❌ ' + (self.languageManager.currentLanguage === 'zh' ? '导入失败' : 'Import failed') + ': ' + result.message, true);
             }
           });
         }
@@ -731,6 +733,9 @@ ModalManager.prototype.hide = function () {
   if (typeof this.dismissDeleteDialog === 'function') {
     this.dismissDeleteDialog();
   }
+  if (typeof this.dismissLegacyImportDialog === 'function') {
+    this.dismissLegacyImportDialog();
+  }
   if (typeof this.dismissContextMenu === 'function') {
     this.dismissContextMenu();
   }
@@ -921,6 +926,119 @@ ModalManager.prototype.applyFilterBarModeState = function () {
 };
 
 /**
+ * 从标签管理器同步最新标签到内存数据与搜索索引（用于跨标签页同步及导入后刷新）
+ * @param {{skipRender?: boolean}=} options
+ */
+ModalManager.prototype.syncTagsFromManager = function (options) {
+  options = options || {};
+  if (!window.SMART_BOOKMARK_TAGS) return;
+
+  var getTags = window.SMART_BOOKMARK_TAGS.getTagsForItem;
+  if (typeof getTags === 'function') {
+    if (Array.isArray(this.allBookmarks)) {
+      for (var bi = 0; bi < this.allBookmarks.length; bi++) {
+        var bm = this.allBookmarks[bi];
+        if (bm && bm.id != null) {
+          bm.tags = getTags('bookmarks', bm.id);
+        }
+      }
+    }
+    if (Array.isArray(this.allFolders)) {
+      for (var fi = 0; fi < this.allFolders.length; fi++) {
+        var fd = this.allFolders[fi];
+        if (fd && fd.id != null) {
+          fd.tags = getTags('folders', fd.id);
+        }
+      }
+    }
+    var syncMixedList = function (list) {
+      if (!Array.isArray(list)) return;
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        if (!item || item.id == null || item.itemType === 'back') continue;
+        item.tags = getTags(item.itemType === 'folder' ? 'folders' : 'bookmarks', item.id);
+      }
+    };
+    syncMixedList(this.filteredBookmarks);
+    if (Array.isArray(this.filteredFolders)) {
+      for (var ff = 0; ff < this.filteredFolders.length; ff++) {
+        var folderRow = this.filteredFolders[ff];
+        if (folderRow && folderRow.id != null) {
+          folderRow.tags = getTags('folders', folderRow.id);
+        }
+      }
+    }
+    if (Array.isArray(this.navigationStack)) {
+      for (var ni = 0; ni < this.navigationStack.length; ni++) {
+        var navState = this.navigationStack[ni];
+        if (navState && navState.type === 'search' && Array.isArray(navState.results)) {
+          syncMixedList(navState.results);
+        }
+      }
+    }
+  }
+
+  // 若当前激活的标签筛选在最新标签表中已不存在，则自动清空
+  if (this.currentTagFilter && typeof window.SMART_BOOKMARK_TAGS.getAllTags === 'function') {
+    var existingTags = window.SMART_BOOKMARK_TAGS.getAllTags();
+    var targetLower = this.currentTagFilter.toLowerCase();
+    var stillExists = false;
+    for (var ti = 0; ti < existingTags.length; ti++) {
+      if ((existingTags[ti] || '').toLowerCase() === targetLower) {
+        stillExists = true;
+        break;
+      }
+    }
+    if (!stillExists) {
+      this.currentTagFilter = null;
+    }
+  }
+
+  // 失效旧搜索索引并在空闲时重建
+  if (this.searchEngine && typeof this.searchEngine.clearIndexes === 'function') {
+    this.searchEngine.clearIndexes();
+  }
+  if (typeof this.scheduleBuildIndexes === 'function') {
+    this.scheduleBuildIndexes();
+  }
+
+  var availableTags = (typeof this.getAvailableFilterTags === 'function')
+    ? this.getAvailableFilterTags()
+    : (typeof window.SMART_BOOKMARK_TAGS.getAllTags === 'function' ? window.SMART_BOOKMARK_TAGS.getAllTags() : []);
+  if (this.uiManager && typeof this.uiManager.updateTagFilterTabs === 'function') {
+    this.uiManager.updateTagFilterTabs(availableTags, this.currentTagFilter);
+  }
+  if (typeof this.refreshFilterBarState === 'function') {
+    this.refreshFilterBarState();
+  }
+  if (this.isTagFilterPopoverOpen && typeof this.renderTagFilterPopoverList === 'function') {
+    this.renderTagFilterPopoverList(this.tagFilterPopoverSearch || '');
+  }
+
+  if (options.skipRender) return;
+  if (!this.uiManager || !this.uiManager.isModalVisible) return;
+
+  var root = typeof this.getRoot === 'function' ? this.getRoot() : null;
+  var searchInput = root && typeof root.getElementById === 'function'
+    ? root.getElementById(window.SMART_BOOKMARK_CONSTANTS.SEARCH_INPUT_ID)
+    : null;
+  var activeQuery = searchInput ? (searchInput.value || '').trim() : '';
+
+  if (activeQuery && !this.isInFolderView && typeof this.handleSearch === 'function') {
+    this.handleSearch(activeQuery);
+    return;
+  }
+
+  if (this.uiManager.currentMode === window.SMART_BOOKMARK_CONSTANTS.MODE_BOOKMARK_SEARCH) {
+    if (typeof this.updateBookmarkList === 'function') {
+      this.updateBookmarkList();
+    }
+  } else if (typeof this.updateFolderList === 'function') {
+    this.updateFolderList();
+  }
+};
+
+/**
  * 清理Modal管理器
  */
 
@@ -936,6 +1054,9 @@ ModalManager.prototype.cleanup = function () {
   }
   if (typeof this.dismissDeleteDialog === 'function') {
     this.dismissDeleteDialog();
+  }
+  if (typeof this.dismissLegacyImportDialog === 'function') {
+    this.dismissLegacyImportDialog();
   }
   if (typeof this.dismissContextMenu === 'function') {
     this.dismissContextMenu();

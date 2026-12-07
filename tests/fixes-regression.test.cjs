@@ -1103,7 +1103,7 @@ test('importData shares background write queue with recordQueryClick so in-fligh
       }
     }
   });
-  const importPromise = ioContext.window.SMART_BOOKMARK_DATA_IO.importData(backupJson);
+  const importPromise = ioContext.window.SMART_BOOKMARK_DATA_IO.importData(backupJson, { allowLegacyV1: true });
   await new Promise(resolve => setImmediate(resolve));
 
   // 3. Release background's in-flight click read; import must execute AFTER it in the shared queue
@@ -1115,4 +1115,135 @@ test('importData shares background write queue with recordQueryClick so in-fligh
   assert.deepEqual(stored.queryHistory, {
     importedq: { '10': { count: 5, lastUsed: 500 } }
   });
+});
+
+test('BookmarkAPI bypassCache skips memory and persistent caches to fetch fresh data', async () => {
+  const freshFolders = [{ id: '1', parentId: '0', title: 'Fresh Bar' }];
+  const freshBookmarks = [{ id: '200', parentId: '1', title: 'Fresh Site', url: 'https://fresh.example.com' }];
+  let stored = {
+    smart_bookmark_cache: {
+      folders: [{ id: '1', parentId: '0', title: 'Stale Bar' }],
+      bookmarks: [{ id: '100', parentId: '1', title: 'Stale Site', url: 'https://stale.example.com' }],
+      timestamp: Date.now(),
+      version: 1
+    }
+  };
+  let bgCalls = [];
+
+  const context = vm.createContext({
+    console: { log() {}, warn() {}, error() {} },
+    Date,
+    Promise,
+    setTimeout(fn) { fn(); },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        lastError: null,
+        sendMessage(msg, cb) {
+          bgCalls.push(msg.action);
+          if (msg.action === 'getBookmarks') cb({ folders: freshFolders });
+          else if (msg.action === 'getAllBookmarks') cb({ bookmarks: freshBookmarks });
+        }
+      },
+      storage: {
+        local: {
+          get(keys, cb) { cb(structuredClone(stored)); },
+          set(data, cb) { stored = { ...stored, ...structuredClone(data) }; cb && cb(); },
+          remove(keys) { for (const k of keys) delete stored[k]; }
+        }
+      }
+    },
+    window: {}
+  });
+
+  loadScripts(context, ['src/utils/bookmark-api.js']);
+  const api = context.window.SMART_BOOKMARK_API;
+
+  // Normal read hits persistent cache (populates memory cache too)
+  const cachedBms = await api.getAllBookmarks();
+  assert.equal(cachedBms[0].id, '100');
+  assert.equal(bgCalls.length, 0);
+
+  // bypassCache read skips both memory and persistent cache
+  const liveFolders = await api.getAllFolders({ bypassCache: true });
+  const liveBookmarks = await api.getAllBookmarks({ bypassCache: true });
+  assert.equal(liveFolders[0].title, 'Fresh Bar');
+  assert.equal(liveBookmarks[0].id, '200');
+  assert.deepEqual(bgCalls, ['getBookmarks', 'getAllBookmarks']);
+
+  // Subsequent normal read now reflects updated cache
+  const afterBms = await api.getAllBookmarks();
+  assert.equal(afterBms[0].id, '200');
+});
+
+test('syncTagsFromManager refreshes bookmark/folder tags across tabs, drops stale tag filter, and rebuilds search index', () => {
+  const tagMap = {
+    bookmarks: { b1: ['NewTag'] },
+    folders: { f1: ['FolderTag'] }
+  };
+  let clearedIndexes = 0;
+  let scheduledBuilds = 0;
+  let searchedQueries = [];
+  let updatedTabs = null;
+
+  const context = vm.createContext({
+    console: { log() {}, warn() {}, error() {} },
+    window: {
+      SMART_BOOKMARK_CONSTANTS: {
+        MODE_BOOKMARK_SEARCH: 'bookmark-search',
+        SEARCH_INPUT_ID: 'search'
+      },
+      SMART_BOOKMARK_TAGS: {
+        getTagsForItem: (type, id) => (tagMap[type] && tagMap[type][id] ? tagMap[type][id].slice() : []),
+        getAllTags: () => ['NewTag', 'FolderTag']
+      }
+    }
+  });
+
+  loadScripts(context, ['src/modal/modal-manager-core.js']);
+
+  const m = Object.create(context.ModalManager.prototype);
+  Object.assign(m, {
+    allBookmarks: [
+      { id: 'b1', title: 'One', url: 'https://one.example.com', tags: ['OldTag'] },
+      { id: 'b2', title: 'Two', url: 'https://two.example.com', tags: ['RemovedTag'] }
+    ],
+    allFolders: [
+      { id: 'f1', title: 'Work', tags: [] }
+    ],
+    filteredBookmarks: [
+      { id: 'b1', itemType: 'bookmark', tags: ['OldTag'] },
+      { id: 'f1', itemType: 'folder', tags: [] }
+    ],
+    filteredFolders: [{ id: 'f1', tags: [] }],
+    navigationStack: [{ type: 'search', results: [{ id: 'b1', itemType: 'bookmark', tags: ['OldTag'] }] }],
+    currentTagFilter: 'RemovedTag',
+    isInFolderView: false,
+    isTagFilterPopoverOpen: false,
+    uiManager: {
+      isModalVisible: true,
+      currentMode: 'bookmark-search',
+      updateTagFilterTabs(tags, active) { updatedTabs = { tags, active }; }
+    },
+    searchEngine: { clearIndexes() { clearedIndexes++; } },
+    scheduleBuildIndexes() { scheduledBuilds++; },
+    refreshFilterBarState() {},
+    getRoot: () => ({ getElementById: () => ({ value: 'NewTag' }) }),
+    handleSearch(q) { searchedQueries.push(q); },
+    updateBookmarkList() {}
+  });
+
+  m.syncTagsFromManager();
+
+  assert.deepEqual(m.allBookmarks[0].tags, ['NewTag']);
+  assert.deepEqual(m.allBookmarks[1].tags, []);
+  assert.deepEqual(m.allFolders[0].tags, ['FolderTag']);
+  assert.deepEqual(m.filteredBookmarks[0].tags, ['NewTag']);
+  assert.deepEqual(m.filteredBookmarks[1].tags, ['FolderTag']);
+  assert.deepEqual(m.navigationStack[0].results[0].tags, ['NewTag']);
+  assert.equal(m.currentTagFilter, null);
+  assert.equal(clearedIndexes, 1);
+  assert.equal(scheduledBuilds, 1);
+  assert.deepEqual(updatedTabs, { tags: ['NewTag', 'FolderTag'], active: null });
+  assert.deepEqual(searchedQueries, ['NewTag']);
 });

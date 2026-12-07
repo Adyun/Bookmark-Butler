@@ -126,14 +126,16 @@ function savePersistentCache(data) {
 
 /**
  * 获取所有书签文件夹
+ * @param {{bypassCache?: boolean}=} options - 可选配置（bypassCache 为 true 时绕过内存与持久化缓存直读后台）
  * @returns {Promise<Array>} 文件夹列表
  */
-function getAllFolders() {
+function getAllFolders(options) {
+  var bypassCache = !!(options && options.bypassCache);
   return retryAsyncFunction(function () {
     var now = Date.now();
 
     // 检查内存缓存
-    if (cache.memory.folders && (now - cache.memory.foldersLastFetch) < cache.memory.ttl) {
+    if (!bypassCache && cache.memory.folders && (now - cache.memory.foldersLastFetch) < cache.memory.ttl) {
       // console.log('Returning cached folders from memory');
       return Promise.resolve(cache.memory.folders);
     }
@@ -141,8 +143,9 @@ function getAllFolders() {
     var invGen = cache.memory.invalidationGeneration;
     var fetchGen = ++cache.memory.foldersFetchGeneration;
 
-    // 检查持久化缓存
-    return loadPersistentCache().then(function (persistentCache) {
+    // 检查持久化缓存（绕过缓存时跳过）
+    var persistentPromise = bypassCache ? Promise.resolve(null) : loadPersistentCache();
+    return persistentPromise.then(function (persistentCache) {
       if (persistentCache && persistentCache.folders) {
         if (fetchGen === cache.memory.foldersFetchGeneration && invGen === cache.memory.invalidationGeneration) {
           // 更新内存缓存
@@ -359,14 +362,16 @@ function searchBookmarks(query) {
 
 /**
  * 获取所有书签
+ * @param {{bypassCache?: boolean}=} options - 可选配置（bypassCache 为 true 时绕过内存与持久化缓存直读后台）
  * @returns {Promise<Array>} 书签列表
  */
-function getAllBookmarks() {
+function getAllBookmarks(options) {
+  var bypassCache = !!(options && options.bypassCache);
   return retryAsyncFunction(function () {
     var now = Date.now();
 
     // 检查内存缓存
-    if (cache.memory.bookmarks && (now - cache.memory.bookmarksLastFetch) < cache.memory.ttl) {
+    if (!bypassCache && cache.memory.bookmarks && (now - cache.memory.bookmarksLastFetch) < cache.memory.ttl) {
       // console.log('Returning cached bookmarks from memory');
       return Promise.resolve(cache.memory.bookmarks);
     }
@@ -374,8 +379,9 @@ function getAllBookmarks() {
     var invGen = cache.memory.invalidationGeneration;
     var fetchGen = ++cache.memory.bookmarksFetchGeneration;
 
-    // 检查持久化缓存
-    return loadPersistentCache().then(function (persistentCache) {
+    // 检查持久化缓存（绕过缓存时跳过）
+    var persistentPromise = bypassCache ? Promise.resolve(null) : loadPersistentCache();
+    return persistentPromise.then(function (persistentCache) {
       if (persistentCache && persistentCache.bookmarks) {
         if (fetchGen === cache.memory.bookmarksFetchGeneration && invGen === cache.memory.invalidationGeneration) {
           // 更新内存缓存

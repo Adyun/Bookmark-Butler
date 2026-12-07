@@ -71,6 +71,7 @@ KeyboardManager.prototype.handleKeyDown = function (e) {
     mm.isTagFilterPopoverOpen ||
     mm.isDeleteDialogOpen ||
     mm.isDuplicateDialogOpen ||
+    mm.isLegacyImportDialogOpen ||
     mm.isContextMenuOpen)) {
     return;
   }

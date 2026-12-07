@@ -49,15 +49,19 @@
         var lower = trimmed.toLowerCase();
         if (lower === 'bookmarks bar' || lower === 'bookmark bar' ||
             lower === 'favorites bar' || lower === 'favorite bar' ||
-            lower === '书签栏' || lower === '收藏夹栏' || lower === 'bookmarks' || lower === 'favorites') {
+            lower === '书签栏' || lower === '收藏夹栏' || lower === '我的最爱栏' ||
+            lower === '書籤列' || lower === '我的最愛列' ||
+            lower === 'bookmarks' || lower === 'favorites') {
             return '~bar';
         }
         if (lower === 'other bookmarks' || lower === 'other favorites' ||
-            lower === '其他书签' || lower === '其他收藏夹') {
+            lower === '其他书签' || lower === '其他收藏夹' || lower === '其他我的最爱' ||
+            lower === '其他書籤' || lower === '其他我的最愛') {
             return '~other';
         }
         if (lower === 'mobile bookmarks' || lower === 'mobile favorites' ||
-            lower === '移动设备书签' || lower === '移动收藏夹') {
+            lower === '移动设备书签' || lower === '移动收藏夹' || lower === '移动设备收藏夹' ||
+            lower === '行動書籤' || lower === '行動裝置我的最愛') {
             return '~mobile';
         }
         return trimmed;
@@ -120,16 +124,16 @@
     }
 
     /**
-     * 异步获取当前浏览器的所有文件夹与书签
+     * 异步获取当前浏览器的所有文件夹与书签（绕过缓存以获取最新同步树）
      * @returns {Promise<{folders: Array, bookmarks: Array}>}
      */
     function fetchBookmarksAndFolders() {
         var folderPromise = (window.SMART_BOOKMARK_API && typeof window.SMART_BOOKMARK_API.getAllFolders === 'function')
-            ? window.SMART_BOOKMARK_API.getAllFolders()
+            ? window.SMART_BOOKMARK_API.getAllFolders({ bypassCache: true })
             : sendMessageForList('getBookmarks', 'folders');
 
         var bookmarkPromise = (window.SMART_BOOKMARK_API && typeof window.SMART_BOOKMARK_API.getAllBookmarks === 'function')
-            ? window.SMART_BOOKMARK_API.getAllBookmarks()
+            ? window.SMART_BOOKMARK_API.getAllBookmarks({ bypassCache: true })
             : sendMessageForList('getAllBookmarks', 'bookmarks');
 
         return Promise.all([folderPromise, bookmarkPromise]).then(function (results) {
@@ -691,12 +695,95 @@
         return clean;
     }
 
+    function hasValidEntitiesObject(entities) {
+        if (!entities || typeof entities !== 'object' || Array.isArray(entities)) {
+            return false;
+        }
+        var hasBookmarksMap = !!(entities.bookmarks && typeof entities.bookmarks === 'object' && !Array.isArray(entities.bookmarks));
+        var hasFoldersMap = !!(entities.folders && typeof entities.folders === 'object' && !Array.isArray(entities.folders));
+        return hasBookmarksMap || hasFoldersMap;
+    }
+
+    function collectIdBoundRefs(data) {
+        var bookmarkIds = {};
+        var folderIds = {};
+        if (!data || typeof data !== 'object') {
+            return { bookmarkIds: [], folderIds: [], totalIds: 0 };
+        }
+        if (data.tags && typeof data.tags === 'object') {
+            if (data.tags.bookmarks && typeof data.tags.bookmarks === 'object') {
+                var bmTagKeys = Object.keys(data.tags.bookmarks);
+                for (var i = 0; i < bmTagKeys.length; i++) bookmarkIds[bmTagKeys[i]] = true;
+            }
+            if (data.tags.folders && typeof data.tags.folders === 'object') {
+                var fdTagKeys = Object.keys(data.tags.folders);
+                for (var j = 0; j < fdTagKeys.length; j++) folderIds[fdTagKeys[j]] = true;
+            }
+        }
+        if (data.pins && typeof data.pins === 'object') {
+            if (data.pins.bookmarks && typeof data.pins.bookmarks === 'object') {
+                var bmPinKeys = Object.keys(data.pins.bookmarks);
+                for (var p1 = 0; p1 < bmPinKeys.length; p1++) bookmarkIds[bmPinKeys[p1]] = true;
+            }
+            if (data.pins.folders && typeof data.pins.folders === 'object') {
+                var fdPinKeys = Object.keys(data.pins.folders);
+                for (var p2 = 0; p2 < fdPinKeys.length; p2++) folderIds[fdPinKeys[p2]] = true;
+            }
+        }
+        if (data.queryHistory && typeof data.queryHistory === 'object') {
+            var qKeys = Object.keys(data.queryHistory);
+            for (var q = 0; q < qKeys.length; q++) {
+                var qEntry = data.queryHistory[qKeys[q]];
+                if (qEntry && typeof qEntry === 'object') {
+                    var qBmKeys = Object.keys(qEntry);
+                    for (var qk = 0; qk < qBmKeys.length; qk++) bookmarkIds[qBmKeys[qk]] = true;
+                }
+            }
+        }
+        var bmList = Object.keys(bookmarkIds);
+        var fdList = Object.keys(folderIds);
+        return {
+            bookmarkIds: bmList,
+            folderIds: fdList,
+            totalIds: bmList.length + fdList.length
+        };
+    }
+
+    function analyzeLegacyV1Ids(data, localFolders, localBookmarks) {
+        var refs = collectIdBoundRefs(data);
+        var localBmSet = {};
+        for (var i = 0; i < (localBookmarks || []).length; i++) {
+            if (localBookmarks[i] && localBookmarks[i].id) {
+                localBmSet[localBookmarks[i].id] = true;
+            }
+        }
+        var localFdSet = {};
+        for (var j = 0; j < (localFolders || []).length; j++) {
+            if (localFolders[j] && localFolders[j].id) {
+                localFdSet[localFolders[j].id] = true;
+            }
+        }
+        var missing = 0;
+        for (var bi = 0; bi < refs.bookmarkIds.length; bi++) {
+            if (!localBmSet[refs.bookmarkIds[bi]]) missing++;
+        }
+        for (var fi = 0; fi < refs.folderIds.length; fi++) {
+            if (!localFdSet[refs.folderIds[fi]]) missing++;
+        }
+        return {
+            totalIds: refs.totalIds,
+            missingLocalIds: missing
+        };
+    }
+
     /**
      * 从 JSON 字符串导入数据（真正的覆盖模式：先清除再写入）
      * @param {string} jsonString - 导出的 JSON 字符串
-     * @returns {Promise<{success: boolean, message: string}>}
+     * @param {{allowLegacyV1?: boolean}=} options - 可选导入配置
+     * @returns {Promise<{success: boolean, message: string, requiresConfirmation?: boolean, reason?: string, legacyStats?: Object}>}
      */
-    function importData(jsonString) {
+    function importData(jsonString, options) {
+        options = options || {};
         return new Promise(function (resolve) {
             try {
                 if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
@@ -727,13 +814,15 @@
                     try {
                         var data = parsed.data;
                         var remapNote = '';
+                        var hasValidEntities = hasValidEntitiesObject(parsed.entities);
 
-                        if (parsed.entities && typeof parsed.entities === 'object') {
+                        if (hasValidEntities) {
                             var remapResult = remapImportData(parsed, localData.folders, localData.bookmarks);
                             if (remapResult) {
+                                var rawRefs = collectIdBoundRefs(parsed.data);
                                 var hadEntities = (remapResult.stats.totalBookmarksInEntities + remapResult.stats.totalFoldersInEntities) > 0;
                                 var nothingMatched = remapResult.stats.matchedBookmarks === 0 && remapResult.stats.matchedFolders === 0;
-                                if (hadEntities && nothingMatched) {
+                                if ((hadEntities || rawRefs.totalIds > 0) && nothingMatched) {
                                     resolve({
                                         success: false,
                                         message: '无法匹配本地书签，已取消导入以免清空现有标签。请确认浏览器书签已同步后再试。'
@@ -748,8 +837,33 @@
                                 }
                                 remapNote += ')';
                             }
+                        } else if (parsed.version >= 2) {
+                            resolve({
+                                success: false,
+                                message: '备份文件缺少跨设备书签映射信息 (entities)，已取消导入以防标签错位。请重新导出 v2 备份。'
+                            });
+                            return;
                         } else if (parsed.version === 1) {
-                            remapNote = ' (v1 单机备份，跨设备无法对齐标签)';
+                            var legacyCheck = analyzeLegacyV1Ids(parsed.data, localData.folders, localData.bookmarks);
+                            if (legacyCheck.totalIds > 0 && !options.allowLegacyV1) {
+                                resolve({
+                                    success: false,
+                                    requiresConfirmation: true,
+                                    reason: 'legacy_v1',
+                                    legacyStats: {
+                                        totalIds: legacyCheck.totalIds,
+                                        missingLocalIds: legacyCheck.missingLocalIds,
+                                        extensionVersion: parsed.extensionVersion || '1.0.1',
+                                        exportedAt: parsed.exportedAt || ''
+                                    },
+                                    message: '检测到旧版 v1 备份（不含网址信息），跨设备导入会导致标签映射到错误网址。请在原设备升级扩展后重新导出 v2 备份；若确认仅在原设备恢复，请确认后继续。'
+                                });
+                                return;
+                            }
+                            remapNote = ' (v1 单机备份，已按原始 ID 导入)';
+                        } else {
+                            resolve({ success: false, message: 'Unsupported version: ' + parsed.version });
+                            return;
                         }
 
                         // 真正的覆盖模式：为所有导出 key 构建写入数据
@@ -862,9 +976,11 @@
 
     /**
      * 打开文件选择器并导入
-     * @returns {Promise<{success: boolean, message: string}>}
+     * @param {{confirmLegacyV1?: Function}=} options - 可选回调配置
+     * @returns {Promise<{success: boolean, message: string, cancelled?: boolean}>}
      */
-    function pickFileAndImport() {
+    function pickFileAndImport(options) {
+        options = options || {};
         return new Promise(function (resolve) {
             var resolved = false;
             var changeTriggered = false; // change 事件已触发（文件已选中、正在读取）
@@ -903,7 +1019,23 @@
                     var reader = new FileReader();
                     reader.onload = function (event) {
                         cleanupInput();
-                        importData(event.target.result).then(safeResolve);
+                        var rawContent = event.target.result;
+                        importData(rawContent).then(function (result) {
+                            if (result && result.requiresConfirmation && result.reason === 'legacy_v1' &&
+                                typeof options.confirmLegacyV1 === 'function') {
+                                Promise.resolve(options.confirmLegacyV1(result)).then(function (confirmed) {
+                                    if (!confirmed) {
+                                        safeResolve({ success: false, cancelled: true, message: 'Cancelled' });
+                                        return;
+                                    }
+                                    importData(rawContent, { allowLegacyV1: true }).then(safeResolve);
+                                }).catch(function () {
+                                    safeResolve({ success: false, cancelled: true, message: 'Cancelled' });
+                                });
+                                return;
+                            }
+                            safeResolve(result);
+                        });
                     };
                     reader.onerror = function () {
                         cleanupInput();

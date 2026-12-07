@@ -132,7 +132,11 @@ function LanguageManager() {
       // 数据管理
       dataManagement: '数据管理',
       exportData: '导出数据',
-      importData: '导入数据'
+      importData: '导入数据',
+      legacyImportTitle: '检测到旧版 v1 备份',
+      legacyImportMessage: '该备份不含书签网址信息，跨设备导入会导致标签映射到错误的网址。建议在原设备更新扩展后重新导出 v2 备份；若确认仅在原设备恢复，可继续导入。',
+      legacyImportMissingHint: '（本机未找到其中 {missing}/{total} 个旧 ID，大概率来自其他设备）',
+      legacyImportConfirmBtn: '仍要导入（仅限本机）'
     },
     en: {
       // Modal titles and buttons
@@ -260,7 +264,11 @@ function LanguageManager() {
       // Data management
       dataManagement: 'Data Management',
       exportData: 'Export Data',
-      importData: 'Import Data'
+      importData: 'Import Data',
+      legacyImportTitle: 'Legacy v1 Backup Detected',
+      legacyImportMessage: 'This backup does not include bookmark URLs. Importing across devices will map tags to wrong URLs. Please update the extension on the original device and export a v2 backup, or continue only on the same device.',
+      legacyImportMissingHint: ' ({missing}/{total} legacy IDs do not exist locally, likely from another device.)',
+      legacyImportConfirmBtn: 'Import Anyway (Same Device)'
     }
   };
 

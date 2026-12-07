@@ -12,6 +12,7 @@ function fixture(folders, bookmarks, initial = {}) {
     let stored = structuredClone(initial);
     let blob;
     let writes = 0;
+    const apiCalls = { folders: [], bookmarks: [] };
     const tree = { folders, bookmarks };
     class TestURL extends URL {
         static createObjectURL(value) { blob = value; return 'blob:test'; }
@@ -31,14 +32,15 @@ function fixture(folders, bookmarks, initial = {}) {
             } }
         },
         window: { SMART_BOOKMARK_API: {
-            getAllFolders: async () => tree.folders,
-            getAllBookmarks: async () => tree.bookmarks
+            getAllFolders: async (opts) => { apiCalls.folders.push(opts || null); return tree.folders; },
+            getAllBookmarks: async (opts) => { apiCalls.bookmarks.push(opts || null); return tree.bookmarks; }
         } }
     });
     vm.runInContext(source, context);
     const io = context.window.SMART_BOOKMARK_DATA_IO;
     return {
         tree,
+        apiCalls,
         get stored() { return stored; },
         get writes() { return writes; },
         async exportBackup() {
@@ -46,7 +48,7 @@ function fixture(folders, bookmarks, initial = {}) {
             assert.equal(result.success, true, result.message);
             return blob.text();
         },
-        importBackup: backup => io.importData(backup)
+        importBackup: (backup, options) => io.importData(backup, options)
     };
 }
 
@@ -135,10 +137,11 @@ test('a uniquely titled bookmark can still match after moving folders', async ()
     assert.deepEqual(f.stored, metadata(['20']));
 });
 
-test('v1 backup sanitizes non-string tags and malformed queryHistory/tagFilterStats', async () => {
+test('v1 backup requires explicit confirmation and sanitizes data once confirmed', async () => {
     const f = fixture([bar], [bookmark('10', 'Alpha')]);
     const v1Backup = JSON.stringify({
         version: 1,
+        extensionVersion: '1.0.1',
         data: {
             tags: {
                 bookmarks: {
@@ -168,7 +171,17 @@ test('v1 backup sanitizes non-string tags and malformed queryHistory/tagFilterSt
         }
     });
 
-    const result = await f.importBackup(v1Backup);
+    // Without explicit confirmation, v1 backup must be blocked to prevent cross-device ID corruption
+    const blocked = await f.importBackup(v1Backup);
+    assert.equal(blocked.success, false);
+    assert.equal(blocked.requiresConfirmation, true);
+    assert.equal(blocked.reason, 'legacy_v1');
+    assert.equal(blocked.legacyStats.totalIds, 4); // bookmarks 10,11,12 + folder 1
+    assert.equal(blocked.legacyStats.missingLocalIds, 2); // 11, 12 not present locally
+    assert.equal(f.writes, 0);
+
+    // After explicit same-device confirmation, v1 backup imports with full sanitization
+    const result = await f.importBackup(v1Backup, { allowLegacyV1: true });
     assert.equal(result.success, true, result.message);
     assert.deepEqual(f.stored.smart_bookmark_tags_v1, {
         bookmarks: { '10': ['Work'] },
@@ -184,4 +197,123 @@ test('v1 backup sanitizes non-string tags and malformed queryHistory/tagFilterSt
     assert.deepEqual(f.stored.queryHistory, {
         valid: { '10': { count: 2, lastUsed: 1000 } }
     });
+});
+
+test('v2 backup missing entities or with empty entities for non-empty data is rejected without writing', async () => {
+    const initial = metadata(['10']);
+    const f = fixture([bar], [bookmark('10', 'Alpha')], initial);
+
+    const missingEntitiesV2 = JSON.stringify({
+        version: 2,
+        data: {
+            tags: { bookmarks: { '99': ['Wrong'] }, folders: {} },
+            pins: { bookmarks: {}, folders: {} },
+            queryHistory: {}
+        }
+    });
+    const res1 = await f.importBackup(missingEntitiesV2);
+    assert.equal(res1.success, false);
+    assert.equal(res1.requiresConfirmation, undefined);
+    assert.equal(f.writes, 0);
+    assert.deepEqual(f.stored, initial);
+
+    const emptyEntitiesV2 = JSON.stringify({
+        version: 2,
+        data: {
+            tags: { bookmarks: { '99': ['Orphan'] }, folders: {} },
+            pins: { bookmarks: {}, folders: {} },
+            queryHistory: {}
+        },
+        entities: { bookmarks: {}, folders: {} }
+    });
+    const res2 = await f.importBackup(emptyEntitiesV2);
+    assert.equal(res2.success, false);
+    assert.equal(f.writes, 0);
+    assert.deepEqual(f.stored, initial);
+});
+
+test('exportData and importData bypass bookmark cache to read live tree', async () => {
+    const f = fixture([bar], [bookmark('10', 'Alpha')], metadata(['10']));
+    const backup = await f.exportBackup();
+    const res = await f.importBackup(backup);
+    assert.equal(res.success, true, res.message);
+    assert.deepEqual(f.apiCalls.folders.map(o => !!(o && o.bypassCache)), [true, true]);
+    assert.deepEqual(f.apiCalls.bookmarks.map(o => !!(o && o.bypassCache)), [true, true]);
+});
+
+test('pickFileAndImport honors confirmLegacyV1 callback for v1 backups', async () => {
+    const v1Content = JSON.stringify({
+        version: 1,
+        extensionVersion: '1.0.1',
+        data: {
+            tags: { bookmarks: { '10': ['Legacy'] }, folders: {} },
+            pins: { bookmarks: {}, folders: {} },
+            queryHistory: {}
+        }
+    });
+    let stored = {};
+    let writes = 0;
+    let fileInput = null;
+    class FakeFileReader {
+        readAsText(file) {
+            this.onload({ target: { result: file.content } });
+        }
+    }
+    const context = vm.createContext({
+        URL, Blob, Map, Date, Promise,
+        FileReader: FakeFileReader,
+        setTimeout() {},
+        document: {
+            createElement() {
+                const listeners = {};
+                fileInput = {
+                    style: {},
+                    addEventListener(evt, fn) { listeners[evt] = fn; },
+                    click() {
+                        listeners.change({ target: { files: [{ content: v1Content }] } });
+                    }
+                };
+                return fileInput;
+            },
+            body: { appendChild() {}, removeChild() {} }
+        },
+        chrome: {
+            runtime: { getManifest() { return { version: '1.0.2' }; } },
+            storage: {
+                local: {
+                    get(keys, cb) { cb(structuredClone(stored)); },
+                    set(data, cb) { stored = structuredClone(data); writes++; cb(); }
+                }
+            }
+        },
+        window: {
+            addEventListener() {},
+            removeEventListener() {},
+            SMART_BOOKMARK_API: {
+                getAllFolders: async () => [bar],
+                getAllBookmarks: async () => [bookmark('10', 'Alpha')]
+            }
+        }
+    });
+    vm.runInContext(source, context);
+    const io = context.window.SMART_BOOKMARK_DATA_IO;
+
+    // 1. User cancels legacy v1 confirmation -> cancelled, no write
+    const cancelRes = await io.pickFileAndImport({
+        confirmLegacyV1: async (info) => {
+            assert.equal(info.reason, 'legacy_v1');
+            return false;
+        }
+    });
+    assert.equal(cancelRes.success, false);
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(writes, 0);
+
+    // 2. User explicitly confirms same-device v1 import -> succeeds and writes
+    const okRes = await io.pickFileAndImport({
+        confirmLegacyV1: async () => true
+    });
+    assert.equal(okRes.success, true, okRes.message);
+    assert.equal(writes, 1);
+    assert.deepEqual(stored.smart_bookmark_tags_v1.bookmarks['10'], ['Legacy']);
 });
